@@ -130,7 +130,7 @@ func NewSnell(option SnellOption) (*Snell, error) {
 		if option.UDP {
 			return nil, fmt.Errorf("snell version %d not support UDP", option.Version)
 		}
-	case snell.Version3:
+	case snell.Version3, snell.Version4:
 	default:
 		return nil, fmt.Errorf("snell version error: %d", option.Version)
 	}

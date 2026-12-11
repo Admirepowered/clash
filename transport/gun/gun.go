@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Dreamacro/clash/common/pool"
+	ctls "github.com/Dreamacro/clash/component/tls"
 
 	"go.uber.org/atomic"
 	"golang.org/x/net/http2"
@@ -193,6 +194,41 @@ func NewHTTP2Client(dialFn DialFn, tlsConfig *tls.Config) *http2.Transport {
 		DisableCompression: true,
 		PingTimeout:        0,
 	}
+}
+
+func NewHTTP2ClientWithTLS(dialFn DialFn, tlsCfg *ctls.Config) *http2.Transport {
+	dialFunc := func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+		pconn, err := dialFn(network, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		c := *tlsCfg
+		if len(c.NextProtos) == 0 {
+			c.NextProtos = []string{http2.NextProtoTLS}
+		}
+		cn, err := ctls.StreamTLSConn(ctx, pconn, &c)
+		if err != nil {
+			pconn.Close()
+			return nil, err
+		}
+		return cn, nil
+	}
+
+	return &http2.Transport{
+		DialTLSContext:     dialFunc,
+		AllowHTTP:          false,
+		DisableCompression: true,
+		PingTimeout:        0,
+	}
+}
+
+func StreamGunWithConnTLS(conn net.Conn, tlsCfg *ctls.Config, cfg *Config) (net.Conn, error) {
+	dialFn := func(network, addr string) (net.Conn, error) {
+		return conn, nil
+	}
+	transport := NewHTTP2ClientWithTLS(dialFn, tlsCfg)
+	return StreamGunWithTransport(transport, cfg)
 }
 
 func StreamGunWithTransport(transport *http2.Transport, cfg *Config) (net.Conn, error) {

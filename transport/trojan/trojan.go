@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sync"
 
+	ctls "github.com/Dreamacro/clash/component/tls"
 	C "github.com/Dreamacro/clash/constant"
 	"github.com/Dreamacro/clash/transport/socks5"
 	"github.com/Dreamacro/clash/transport/vmess"
@@ -39,10 +40,13 @@ var (
 )
 
 type Option struct {
-	Password       string
-	ALPN           []string
-	ServerName     string
-	SkipCertVerify bool
+	Password          string
+	ALPN              []string
+	ServerName        string
+	SkipCertVerify    bool
+	Fingerprint       string
+	ClientFingerprint string
+	Reality           *ctls.RealityConfig
 }
 
 type WebsocketOption struct {
@@ -63,29 +67,49 @@ func (t *Trojan) StreamConn(conn net.Conn) (net.Conn, error) {
 		alpn = t.option.ALPN
 	}
 
-	tlsConfig := &tls.Config{
-		NextProtos:         alpn,
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: t.option.SkipCertVerify,
-		ServerName:         t.option.ServerName,
-	}
-
-	tlsConn := tls.Client(conn, tlsConfig)
-
-	// fix tls handshake not timeout
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTLSTimeout)
 	defer cancel()
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return nil, err
-	}
 
-	return tlsConn, nil
+	return ctls.StreamTLSConn(ctx, conn, &ctls.Config{
+		ServerName:        t.option.ServerName,
+		SkipCertVerify:    t.option.SkipCertVerify,
+		NextProtos:        alpn,
+		MinVersion:        tls.VersionTLS12,
+		Fingerprint:       t.option.Fingerprint,
+		ClientFingerprint: t.option.ClientFingerprint,
+		Reality:           t.option.Reality,
+	})
 }
 
 func (t *Trojan) StreamWebsocketConn(conn net.Conn, wsOptions *WebsocketOption) (net.Conn, error) {
 	alpn := defaultWebsocketALPN
 	if len(t.option.ALPN) != 0 {
 		alpn = t.option.ALPN
+	}
+
+	if t.option.ClientFingerprint != "" || t.option.Fingerprint != "" || t.option.Reality != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTLSTimeout)
+		defer cancel()
+		var err error
+		conn, err = ctls.StreamTLSConn(ctx, conn, &ctls.Config{
+			ServerName:        t.option.ServerName,
+			SkipCertVerify:    t.option.SkipCertVerify,
+			NextProtos:        alpn,
+			MinVersion:        tls.VersionTLS12,
+			Fingerprint:       t.option.Fingerprint,
+			ClientFingerprint: t.option.ClientFingerprint,
+			Reality:           t.option.Reality,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return vmess.StreamWebsocketConn(conn, &vmess.WebsocketConfig{
+			Host:    wsOptions.Host,
+			Port:    wsOptions.Port,
+			Path:    wsOptions.Path,
+			Headers: wsOptions.Headers,
+			TLS:     false,
+		})
 	}
 
 	tlsConfig := &tls.Config{

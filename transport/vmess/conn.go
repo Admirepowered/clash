@@ -78,7 +78,9 @@ func (vc *Conn) sendRequest() error {
 	// P Sec Reserve Cmd
 	buf.PutUint8(byte(p<<4) | vc.security)
 	buf.PutUint8(0)
-	if vc.dst.UDP {
+	if vc.dst.Mux {
+		buf.PutUint8(CommandMux)
+	} else if vc.dst.UDP {
 		buf.PutUint8(CommandUDP)
 	} else {
 		buf.PutUint8(CommandTCP)

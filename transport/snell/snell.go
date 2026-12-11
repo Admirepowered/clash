@@ -16,6 +16,7 @@ const (
 	Version1            = 1
 	Version2            = 2
 	Version3            = 3
+	Version4            = 4
 	DefaultSnellVersion = Version1
 
 	// max packet length
@@ -85,7 +86,7 @@ func WriteHeader(conn net.Conn, host string, port uint, version int) error {
 	buf := pool.GetBytesBuffer()
 	defer pool.PutBytesBuffer(buf)
 	buf.PutUint8(Version)
-	if version == Version2 {
+	if version == Version2 || version == Version4 {
 		buf.PutUint8(CommandConnectV2)
 	} else {
 		buf.PutUint8(CommandConnect)

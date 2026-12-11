@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sync"
 
@@ -154,7 +155,17 @@ func updateHosts(tree *trie.DomainTrie) {
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]provider.ProxyProvider) {
+	oldProxies := tunnel.Proxies()
 	tunnel.UpdateProxies(proxies, providers)
+	for _, p := range oldProxies {
+		if ap, ok := p.(*adapter.Proxy); ok {
+			if closer, ok := ap.ProxyAdapter.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		} else if closer, ok := p.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
 }
 
 func updateRules(rules []C.Rule) {

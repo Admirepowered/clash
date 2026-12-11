@@ -20,7 +20,15 @@ const (
 	Socks5
 	Http
 	Vmess
+	Vless
 	Trojan
+	Hysteria
+	Hysteria2
+	Tuic
+	WireGuard
+	Ssh
+	AnyTLS
+	Mieru
 
 	Relay
 	Selector
@@ -142,8 +150,24 @@ func (at AdapterType) String() string {
 		return "Http"
 	case Vmess:
 		return "Vmess"
+	case Vless:
+		return "Vless"
 	case Trojan:
 		return "Trojan"
+	case Hysteria:
+		return "Hysteria"
+	case Hysteria2:
+		return "Hysteria2"
+	case Tuic:
+		return "Tuic"
+	case WireGuard:
+		return "WireGuard"
+	case Ssh:
+		return "SSH"
+	case AnyTLS:
+		return "AnyTLS"
+	case Mieru:
+		return "Mieru"
 
 	case Relay:
 		return "Relay"

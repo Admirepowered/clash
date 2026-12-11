@@ -33,6 +33,7 @@ const (
 const (
 	CommandTCP byte = 1
 	CommandUDP byte = 2
+	CommandMux byte = 3
 )
 
 // Addr types
@@ -45,6 +46,7 @@ const (
 // DstAddr store destination address
 type DstAddr struct {
 	UDP      bool
+	Mux      bool
 	AddrType byte
 	Addr     []byte
 	Port     uint

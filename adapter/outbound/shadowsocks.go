@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/Dreamacro/clash/common/structure"
 	"github.com/Dreamacro/clash/component/dialer"
@@ -14,11 +16,15 @@ import (
 	obfs "github.com/Dreamacro/clash/transport/simple-obfs"
 	"github.com/Dreamacro/clash/transport/socks5"
 	v2rayObfs "github.com/Dreamacro/clash/transport/v2ray-plugin"
+
+	singSS "github.com/sagernet/sing-shadowsocks"
+	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 )
 
 type ShadowSocks struct {
 	*Base
 	cipher core.Cipher
+	ss2022 singSS.Method
 
 	// obfs
 	obfsMode    string
@@ -68,6 +74,9 @@ func (ss *ShadowSocks) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, e
 			return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
 		}
 	}
+	if ss.ss2022 != nil {
+		return ss.ss2022.DialEarlyConn(c, parseSingAddr(metadata)), nil
+	}
 	c = ss.cipher.StreamConn(c)
 	_, err := c.Write(serializesSocksAddr(metadata))
 	return c, err
@@ -91,6 +100,15 @@ func (ss *ShadowSocks) DialContext(ctx context.Context, metadata *C.Metadata, op
 
 // ListenPacketContext implements C.ProxyAdapter
 func (ss *ShadowSocks) ListenPacketContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (C.PacketConn, error) {
+	if ss.ss2022 != nil {
+		udpConn, err := dialer.DialContext(ctx, "udp", ss.addr, ss.Base.DialOptions(opts...)...)
+		if err != nil {
+			return nil, err
+		}
+		pc := ss.ss2022.DialPacketConn(udpConn)
+		return newPacketConn(pc, ss), nil
+	}
+
 	pc, err := dialer.ListenPacket(ctx, "udp", "", ss.Base.DialOptions(opts...)...)
 	if err != nil {
 		return nil, err
@@ -110,9 +128,22 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
 	cipher := option.Cipher
 	password := option.Password
-	ciph, err := core.PickCipher(cipher, nil, password)
-	if err != nil {
-		return nil, fmt.Errorf("ss %s initialize error: %w", addr, err)
+	var (
+		ciph   core.Cipher
+		ss2022 singSS.Method
+		err    error
+	)
+	lowerCipher := strings.ToLower(cipher)
+	if slices.Contains(shadowaead_2022.List, lowerCipher) {
+		ss2022, err = shadowaead_2022.NewWithPassword(lowerCipher, password, nil)
+		if err != nil {
+			return nil, fmt.Errorf("ss2022 %s initialize error: %w", addr, err)
+		}
+	} else {
+		ciph, err = core.PickCipher(cipher, nil, password)
+		if err != nil {
+			return nil, fmt.Errorf("ss %s initialize error: %w", addr, err)
+		}
 	}
 
 	var v2rayOption *v2rayObfs.Option
@@ -164,6 +195,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 			rmark: option.RoutingMark,
 		},
 		cipher: ciph,
+		ss2022: ss2022,
 
 		obfsMode:    obfsMode,
 		v2rayOption: v2rayOption,

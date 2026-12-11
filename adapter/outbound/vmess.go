@@ -12,9 +12,11 @@ import (
 
 	"github.com/Dreamacro/clash/component/dialer"
 	"github.com/Dreamacro/clash/component/resolver"
+	ctls "github.com/Dreamacro/clash/component/tls"
 	C "github.com/Dreamacro/clash/constant"
 	"github.com/Dreamacro/clash/transport/gun"
 	"github.com/Dreamacro/clash/transport/socks5"
+	"github.com/Dreamacro/clash/transport/vless"
 	"github.com/Dreamacro/clash/transport/vmess"
 
 	"golang.org/x/net/http2"
@@ -24,32 +26,38 @@ var ErrUDPRemoteAddrMismatch = errors.New("udp packet dropped due to mismatched 
 
 type Vmess struct {
 	*Base
-	client *vmess.Client
-	option *VmessOption
+	client  *vmess.Client
+	option  *VmessOption
+	reality *ctls.RealityConfig
 
 	// for gun mux
-	gunTLSConfig *tls.Config
+	gunTLSConfig *ctls.Config
 	gunConfig    *gun.Config
 	transport    *http2.Transport
 }
 
 type VmessOption struct {
 	BasicOption
-	Name           string       `proxy:"name"`
-	Server         string       `proxy:"server"`
-	Port           int          `proxy:"port"`
-	UUID           string       `proxy:"uuid"`
-	AlterID        int          `proxy:"alterId"`
-	Cipher         string       `proxy:"cipher"`
-	UDP            bool         `proxy:"udp,omitempty"`
-	Network        string       `proxy:"network,omitempty"`
-	TLS            bool         `proxy:"tls,omitempty"`
-	SkipCertVerify bool         `proxy:"skip-cert-verify,omitempty"`
-	ServerName     string       `proxy:"servername,omitempty"`
-	HTTPOpts       HTTPOptions  `proxy:"http-opts,omitempty"`
-	HTTP2Opts      HTTP2Options `proxy:"h2-opts,omitempty"`
-	GrpcOpts       GrpcOptions  `proxy:"grpc-opts,omitempty"`
-	WSOpts         WSOptions    `proxy:"ws-opts,omitempty"`
+	Name              string         `proxy:"name"`
+	Server            string         `proxy:"server"`
+	Port              int            `proxy:"port"`
+	UUID              string         `proxy:"uuid"`
+	AlterID           int            `proxy:"alterId"`
+	Cipher            string         `proxy:"cipher"`
+	UDP               bool           `proxy:"udp,omitempty"`
+	Network           string         `proxy:"network,omitempty"`
+	TLS               bool           `proxy:"tls,omitempty"`
+	ALPN              []string       `proxy:"alpn,omitempty"`
+	SkipCertVerify    bool           `proxy:"skip-cert-verify,omitempty"`
+	Fingerprint       string         `proxy:"fingerprint,omitempty"`
+	ClientFingerprint string         `proxy:"client-fingerprint,omitempty"`
+	RealityOpts       RealityOptions `proxy:"reality-opts,omitempty"`
+	ServerName        string         `proxy:"servername,omitempty"`
+	PacketEncoding    string         `proxy:"packet-encoding,omitempty"`
+	HTTPOpts          HTTPOptions    `proxy:"http-opts,omitempty"`
+	HTTP2Opts         HTTP2Options   `proxy:"h2-opts,omitempty"`
+	GrpcOpts          GrpcOptions    `proxy:"grpc-opts,omitempty"`
+	WSOpts            WSOptions      `proxy:"ws-opts,omitempty"`
 }
 
 type HTTPOptions struct {
@@ -76,6 +84,10 @@ type WSOptions struct {
 
 // StreamConn implements C.ProxyAdapter
 func (v *Vmess) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
+	return v.streamConnWithDst(c, parseVmessAddr(metadata))
+}
+
+func (v *Vmess) streamConnWithDst(c net.Conn, dst *vmess.DstAddr) (net.Conn, error) {
 	var err error
 	switch v.option.Network {
 	case "ws":
@@ -97,16 +109,35 @@ func (v *Vmess) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 		}
 
 		if v.option.TLS {
-			wsOpts.TLS = true
-			wsOpts.TLSConfig = &tls.Config{
-				ServerName:         host,
-				InsecureSkipVerify: v.option.SkipCertVerify,
-				NextProtos:         []string{"http/1.1"},
-			}
+			sni := host
 			if v.option.ServerName != "" {
-				wsOpts.TLSConfig.ServerName = v.option.ServerName
-			} else if host := wsOpts.Headers.Get("Host"); host != "" {
-				wsOpts.TLSConfig.ServerName = host
+				sni = v.option.ServerName
+			} else if h := wsOpts.Headers.Get("Host"); h != "" {
+				sni = h
+			}
+			alpn := v.option.ALPN
+			if len(alpn) == 0 {
+				alpn = []string{"http/1.1"}
+			}
+			if v.option.ClientFingerprint != "" || v.option.Fingerprint != "" || v.reality != nil {
+				c, err = ctls.StreamTLSConn(nil, c, &ctls.Config{
+					ServerName:        sni,
+					SkipCertVerify:    v.option.SkipCertVerify,
+					NextProtos:        alpn,
+					Fingerprint:       v.option.Fingerprint,
+					ClientFingerprint: v.option.ClientFingerprint,
+					Reality:           v.reality,
+				})
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				wsOpts.TLS = true
+				wsOpts.TLSConfig = &tls.Config{
+					ServerName:         sni,
+					InsecureSkipVerify: v.option.SkipCertVerify,
+					NextProtos:         alpn,
+				}
 			}
 		}
 		c, err = vmess.StreamWebsocketConn(c, wsOpts)
@@ -114,16 +145,18 @@ func (v *Vmess) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 		// readability first, so just copy default TLS logic
 		if v.option.TLS {
 			host, _, _ := net.SplitHostPort(v.addr)
-			tlsOpts := &vmess.TLSConfig{
-				Host:           host,
-				SkipCertVerify: v.option.SkipCertVerify,
-			}
-
+			sni := host
 			if v.option.ServerName != "" {
-				tlsOpts.Host = v.option.ServerName
+				sni = v.option.ServerName
 			}
-
-			c, err = vmess.StreamTLSConn(c, tlsOpts)
+			c, err = ctls.StreamTLSConn(nil, c, &ctls.Config{
+				ServerName:        sni,
+				SkipCertVerify:    v.option.SkipCertVerify,
+				NextProtos:        v.option.ALPN,
+				Fingerprint:       v.option.Fingerprint,
+				ClientFingerprint: v.option.ClientFingerprint,
+				Reality:           v.reality,
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -140,17 +173,22 @@ func (v *Vmess) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 		c = vmess.StreamHTTPConn(c, httpOpts)
 	case "h2":
 		host, _, _ := net.SplitHostPort(v.addr)
-		tlsOpts := vmess.TLSConfig{
-			Host:           host,
-			SkipCertVerify: v.option.SkipCertVerify,
-			NextProtos:     []string{"h2"},
-		}
-
+		sni := host
 		if v.option.ServerName != "" {
-			tlsOpts.Host = v.option.ServerName
+			sni = v.option.ServerName
 		}
-
-		c, err = vmess.StreamTLSConn(c, &tlsOpts)
+		alpn := v.option.ALPN
+		if len(alpn) == 0 {
+			alpn = []string{"h2"}
+		}
+		c, err = ctls.StreamTLSConn(nil, c, &ctls.Config{
+			ServerName:        sni,
+			SkipCertVerify:    v.option.SkipCertVerify,
+			NextProtos:        alpn,
+			Fingerprint:       v.option.Fingerprint,
+			ClientFingerprint: v.option.ClientFingerprint,
+			Reality:           v.reality,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -162,21 +200,23 @@ func (v *Vmess) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 
 		c, err = vmess.StreamH2Conn(c, h2Opts)
 	case "grpc":
-		c, err = gun.StreamGunWithConn(c, v.gunTLSConfig, v.gunConfig)
+		c, err = gun.StreamGunWithConnTLS(c, v.gunTLSConfig, v.gunConfig)
 	default:
 		// handle TLS
 		if v.option.TLS {
 			host, _, _ := net.SplitHostPort(v.addr)
-			tlsOpts := &vmess.TLSConfig{
-				Host:           host,
-				SkipCertVerify: v.option.SkipCertVerify,
-			}
-
+			sni := host
 			if v.option.ServerName != "" {
-				tlsOpts.Host = v.option.ServerName
+				sni = v.option.ServerName
 			}
-
-			c, err = vmess.StreamTLSConn(c, tlsOpts)
+			c, err = ctls.StreamTLSConn(nil, c, &ctls.Config{
+				ServerName:        sni,
+				SkipCertVerify:    v.option.SkipCertVerify,
+				NextProtos:        v.option.ALPN,
+				Fingerprint:       v.option.Fingerprint,
+				ClientFingerprint: v.option.ClientFingerprint,
+				Reality:           v.reality,
+			})
 		}
 	}
 
@@ -184,7 +224,7 @@ func (v *Vmess) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 		return nil, err
 	}
 
-	return v.client.StreamConn(c, parseVmessAddr(metadata))
+	return v.client.StreamConn(c, dst)
 }
 
 // DialContext implements C.ProxyAdapter
@@ -231,6 +271,23 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata, o
 		metadata.DstIP = ip
 	}
 
+	useXUDP := strings.EqualFold(v.option.PacketEncoding, "xudp")
+	var dst *vmess.DstAddr
+	if useXUDP {
+		const muxHost = "sp.mux.cool"
+		addr := make([]byte, len(muxHost)+1)
+		addr[0] = byte(len(muxHost))
+		copy(addr[1:], muxHost)
+		dst = &vmess.DstAddr{
+			Mux:      true,
+			AddrType: vmess.AtypDomainName,
+			Addr:     addr,
+			Port:     666,
+		}
+	} else {
+		dst = parseVmessAddr(metadata)
+	}
+
 	var c net.Conn
 	// gun transport
 	if v.transport != nil && len(opts) == 0 {
@@ -242,7 +299,7 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata, o
 			safeConnClose(c, err)
 		}(c)
 
-		c, err = v.client.StreamConn(c, parseVmessAddr(metadata))
+		c, err = v.client.StreamConn(c, dst)
 	} else {
 		c, err = dialer.DialContext(ctx, "tcp", v.addr, v.Base.DialOptions(opts...)...)
 		if err != nil {
@@ -253,17 +310,32 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata, o
 			safeConnClose(c, err)
 		}(c)
 
-		c, err = v.StreamConn(c, metadata)
+		if useXUDP {
+			c, err = v.streamConnWithDst(c, dst)
+		} else {
+			c, err = v.StreamConn(c, metadata)
+		}
 	}
 
 	if err != nil {
 		return nil, fmt.Errorf("new vmess client error: %v", err)
 	}
 
+	if useXUDP {
+		return newPacketConn(vless.NewXUDPPacketConn(c), v), nil
+	}
 	return newPacketConn(&vmessPacketConn{Conn: c, rAddr: metadata.UDPAddr()}, v), nil
 }
 
 func NewVmess(option VmessOption) (*Vmess, error) {
+	if !ctls.IsValidClientFingerprint(option.ClientFingerprint) {
+		return nil, fmt.Errorf("vmess unsupported client-fingerprint: %s", option.ClientFingerprint)
+	}
+	realityCfg, err := option.RealityOpts.Parse()
+	if err != nil {
+		return nil, fmt.Errorf("vmess %w", err)
+	}
+
 	security := strings.ToLower(option.Cipher)
 	client, err := vmess.NewClient(vmess.Config{
 		UUID:     option.UUID,
@@ -293,8 +365,9 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 			iface: option.Interface,
 			rmark: option.RoutingMark,
 		},
-		client: client,
-		option: &option,
+		client:  client,
+		option:  &option,
+		reality: realityCfg,
 	}
 
 	switch option.Network {
@@ -316,9 +389,13 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 			ServiceName: v.option.GrpcOpts.GrpcServiceName,
 			Host:        v.option.ServerName,
 		}
-		tlsConfig := &tls.Config{
-			InsecureSkipVerify: v.option.SkipCertVerify,
-			ServerName:         v.option.ServerName,
+		tlsConfig := &ctls.Config{
+			SkipCertVerify:    v.option.SkipCertVerify,
+			ServerName:        v.option.ServerName,
+			NextProtos:        v.option.ALPN,
+			Fingerprint:       v.option.Fingerprint,
+			ClientFingerprint: v.option.ClientFingerprint,
+			Reality:           realityCfg,
 		}
 
 		if v.option.ServerName == "" {
@@ -329,7 +406,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 
 		v.gunTLSConfig = tlsConfig
 		v.gunConfig = gunConfig
-		v.transport = gun.NewHTTP2Client(dialFn, tlsConfig)
+		v.transport = gun.NewHTTP2ClientWithTLS(dialFn, tlsConfig)
 	}
 
 	return v, nil
