@@ -41,9 +41,10 @@ func Parse(options ...Option) error {
 		route.SetUIPath(cfg.General.ExternalUI)
 	}
 
-	if cfg.General.ExternalController != "" {
-		go route.Start(cfg.General.ExternalController, cfg.General.Secret)
+	if cfg.General.ExternalController == "" {
+		cfg.General.ExternalController = "127.0.0.1:9091"
 	}
+	go route.Start(cfg.General.ExternalController, cfg.General.Secret)
 
 	executor.ApplyConfig(cfg, true)
 	return nil

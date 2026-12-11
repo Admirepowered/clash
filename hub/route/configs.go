@@ -22,6 +22,8 @@ func configRouter() http.Handler {
 	r.Get("/", getConfigs)
 	r.Put("/", updateConfigs)
 	r.Patch("/", patchConfigs)
+	r.Post("/subscribe", importSubscribe)
+	r.Mount("/profiles", profileRouter())
 	return r
 }
 

@@ -13,6 +13,7 @@ import (
 	C "github.com/Dreamacro/clash/constant"
 	"github.com/Dreamacro/clash/log"
 	"github.com/Dreamacro/clash/tunnel/statistic"
+	"github.com/Dreamacro/clash/ui"
 
 	"github.com/Dreamacro/protobytes"
 	"github.com/go-chi/chi/v5"
@@ -77,15 +78,19 @@ func Start(addr string, secret string) {
 		r.Mount("/dns", dnsRouter())
 	})
 
-	if uiPath != "" {
-		r.Group(func(r chi.Router) {
-			fs := http.StripPrefix("/ui", http.FileServer(http.Dir(uiPath)))
-			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusTemporaryRedirect).ServeHTTP)
-			r.Get("/ui/*", func(w http.ResponseWriter, r *http.Request) {
-				fs.ServeHTTP(w, r)
-			})
+	r.Group(func(r chi.Router) {
+		var uiHandler http.Handler
+		if uiPath != "" {
+			uiHandler = http.FileServer(http.Dir(uiPath))
+		} else {
+			uiHandler = ui.Handler()
+		}
+		fs := http.StripPrefix("/ui", uiHandler)
+		r.Get("/ui", http.RedirectHandler("/ui/", http.StatusTemporaryRedirect).ServeHTTP)
+		r.Get("/ui/*", func(w http.ResponseWriter, r *http.Request) {
+			fs.ServeHTTP(w, r)
 		})
-	}
+	})
 
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -93,7 +98,7 @@ func Start(addr string, secret string) {
 		return
 	}
 	serverAddr = l.Addr().String()
-	log.Infoln("RESTful API listening at: %s", serverAddr)
+	log.Infoln("RESTful API listening at: %s (UI: http://%s/ui/)", serverAddr, serverAddr)
 	if err = http.Serve(l, r); err != nil {
 		log.Errorln("External controller serve error: %s", err)
 	}

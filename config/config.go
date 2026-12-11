@@ -116,9 +116,9 @@ type RawDNS struct {
 	EnhancedMode      C.DNSMode         `yaml:"enhanced-mode"`
 	FakeIPRange       string            `yaml:"fake-ip-range"`
 	FakeIPFilter      []string          `yaml:"fake-ip-filter"`
-	DefaultNameserver []string          `yaml:"default-nameserver"`
-	NameServerPolicy  map[string]string `yaml:"nameserver-policy"`
-	SearchDomains     []string          `yaml:"search-domains"`
+	DefaultNameserver []string       `yaml:"default-nameserver"`
+	NameServerPolicy  map[string]any `yaml:"nameserver-policy"`
+	SearchDomains     []string       `yaml:"search-domains"`
 }
 
 type RawFallbackFilter struct {
@@ -595,18 +595,42 @@ func parseNameServer(servers []string) ([]dns.NameServer, error) {
 	return nameservers, nil
 }
 
-func parseNameServerPolicy(nsPolicy map[string]string) (map[string]dns.NameServer, error) {
+func parseNameServerPolicy(nsPolicy map[string]any) (map[string]dns.NameServer, error) {
 	policy := map[string]dns.NameServer{}
 
-	for domain, server := range nsPolicy {
-		nameservers, err := parseNameServer([]string{server})
+	for domainKey, rawServer := range nsPolicy {
+		var servers []string
+		switch v := rawServer.(type) {
+		case string:
+			servers = []string{v}
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok && s != "" {
+					servers = append(servers, s)
+				}
+			}
+		case []string:
+			servers = v
+		default:
+			return nil, fmt.Errorf("DNS NameServerPolicy invalid value for %s", domainKey)
+		}
+		if len(servers) == 0 {
+			continue
+		}
+		nameservers, err := parseNameServer(servers)
 		if err != nil {
 			return nil, err
 		}
-		if _, valid := trie.ValidAndSplitDomain(domain); !valid {
-			return nil, fmt.Errorf("DNS ResoverRule invalid domain: %s", domain)
+		for _, domain := range strings.Split(domainKey, ",") {
+			domain = strings.TrimSpace(domain)
+			if domain == "" {
+				continue
+			}
+			if _, valid := trie.ValidAndSplitDomain(domain); !valid {
+				return nil, fmt.Errorf("DNS ResoverRule invalid domain: %s", domain)
+			}
+			policy[domain] = nameservers[0]
 		}
-		policy[domain] = nameservers[0]
 	}
 
 	return policy, nil
