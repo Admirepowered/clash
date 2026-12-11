@@ -18,6 +18,7 @@ import (
 	C "github.com/Dreamacro/clash/constant"
 	providerTypes "github.com/Dreamacro/clash/constant/provider"
 	"github.com/Dreamacro/clash/dns"
+	"github.com/Dreamacro/clash/listener/tun"
 	"github.com/Dreamacro/clash/log"
 	R "github.com/Dreamacro/clash/rule"
 	T "github.com/Dreamacro/clash/tunnel"
@@ -98,6 +99,7 @@ type Config struct {
 	Hosts        *trie.DomainTrie
 	Profile      *Profile
 	Inbounds     []C.Inbound
+	Tun          tun.Config
 	Rules        []C.Rule
 	Users        []auth.AuthUser
 	Proxies      map[string]C.Proxy
@@ -208,6 +210,7 @@ type RawConfig struct {
 	ProxyProvider map[string]map[string]any `yaml:"proxy-providers"`
 	Hosts         map[string]string         `yaml:"hosts"`
 	Inbounds      []C.Inbound               `yaml:"inbounds"`
+	Tun           tun.Config                `yaml:"tun"`
 	DNS           RawDNS                    `yaml:"dns"`
 	Experimental  Experimental              `yaml:"experimental"`
 	Profile       Profile                   `yaml:"profile"`
@@ -255,6 +258,15 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 		Profile: Profile{
 			StoreSelected: true,
 		},
+		Tun: tun.Config{
+			Enable:              false,
+			Device:              "Clash",
+			MTU:                 9000,
+			Inet4Address:        "198.18.0.1/30",
+			AutoRoute:           true,
+			AutoDetectInterface: true,
+			DNSHijack:           []string{"any:53"},
+		},
 	}
 
 	if err := yaml.Unmarshal(buf, rawCfg); err != nil {
@@ -277,6 +289,10 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	config.General = general
 
 	config.Inbounds = rawCfg.Inbounds
+	config.Tun = rawCfg.Tun
+	if rawCfg.DNS.Enable {
+		config.Tun.DNSListen = rawCfg.DNS.Listen
+	}
 
 	proxies, providers, err := parseProxies(rawCfg)
 	if err != nil {

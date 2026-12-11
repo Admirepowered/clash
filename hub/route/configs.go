@@ -9,6 +9,7 @@ import (
 	C "github.com/Dreamacro/clash/constant"
 	"github.com/Dreamacro/clash/hub/executor"
 	"github.com/Dreamacro/clash/listener"
+	"github.com/Dreamacro/clash/listener/tun"
 	"github.com/Dreamacro/clash/log"
 	"github.com/Dreamacro/clash/tunnel"
 
@@ -29,7 +30,13 @@ func configRouter() http.Handler {
 
 func getConfigs(w http.ResponseWriter, r *http.Request) {
 	general := executor.GetGeneral()
-	render.JSON(w, r, general)
+	render.JSON(w, r, struct {
+		*config.General
+		Tun tun.Config `json:"tun"`
+	}{
+		General: general,
+		Tun:     tun.GetConfig(),
+	})
 }
 
 func patchConfigs(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +51,9 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		Mode        *tunnel.TunnelMode `json:"mode"`
 		LogLevel    *log.LogLevel      `json:"log-level"`
 		IPv6        *bool              `json:"ipv6"`
+		Tun         *struct {
+			Enable *bool `json:"enable"`
+		} `json:"tun"`
 	}{}
 	if err := render.DecodeJSON(r.Body, &general); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -79,6 +89,16 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	ports.MixedPort = lo.FromPtrOr(general.MixedPort, ports.MixedPort)
 
 	listener.ReCreatePortsListeners(*ports, tunnel.TCPIn(), tunnel.UDPIn())
+
+	if general.Tun != nil && general.Tun.Enable != nil {
+		tunCfg := tun.GetConfig()
+		tunCfg.Enable = *general.Tun.Enable
+		if err := tun.ReCreate(tunCfg, tunnel.TCPIn(), tunnel.UDPIn()); err != nil {
+			render.Status(r, http.StatusInternalServerError)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
+	}
 
 	render.NoContent(w, r)
 }

@@ -11,6 +11,7 @@ export default function Settings({ config, onRefresh, notify, onSecretUpdated })
     mode: 'rule',
     'log-level': 'info',
     ipv6: false,
+    tunEnable: false,
   })
   const [secretInput, setSecretInput] = useState(getSecret())
   const [configPath, setConfigPath] = useState('')
@@ -27,6 +28,7 @@ export default function Settings({ config, onRefresh, notify, onSecretUpdated })
         mode: (config.mode || 'rule').toLowerCase(),
         'log-level': (config['log-level'] || 'info').toLowerCase(),
         ipv6: !!config.ipv6,
+        tunEnable: !!config.tun?.enable,
       })
     }
   }, [config])
@@ -45,6 +47,7 @@ export default function Settings({ config, onRefresh, notify, onSecretUpdated })
           mode: form.mode,
           'log-level': form['log-level'],
           ipv6: !!form.ipv6,
+          tun: { enable: !!form.tunEnable },
         }),
       })
       notify('运行参数已更新')
@@ -131,6 +134,13 @@ export default function Settings({ config, onRefresh, notify, onSecretUpdated })
           <div className="field">
             <label>IPv6</label>
             <select className="select" value={String(form.ipv6)} onChange={(e) => setForm({ ...form, ipv6: e.target.value === 'true' })}>
+              <option value="false">关闭</option>
+              <option value="true">开启</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>TUN 模式 (Wintun，需管理员权限)</label>
+            <select className="select" value={String(form.tunEnable)} onChange={(e) => setForm({ ...form, tunEnable: e.target.value === 'true' })}>
               <option value="false">关闭</option>
               <option value="true">开启</option>
             </select>

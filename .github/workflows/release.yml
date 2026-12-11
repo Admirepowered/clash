@@ -9,7 +9,7 @@ on:
         type: string
         default: ''
       target:
-        description: '构建范围: all (linux/darwin/windows amd64) 或 releases (全平台压缩包)'
+        description: '构建范围: all (常用6端: win/linux/mac amd64+arm64) 或 releases (全平台26端)'
         required: true
         type: choice
         default: all
@@ -63,7 +63,7 @@ jobs:
           fi
           TARGET="${{ inputs.target }}"
           if [ -z "$TARGET" ]; then
-            TARGET="releases"
+            TARGET="all"
           fi
           echo "VERSION=$TAG" >> "$GITHUB_OUTPUT"
           echo "TARGET=$TARGET" >> "$GITHUB_OUTPUT"
@@ -75,7 +75,11 @@ jobs:
           BUILDTAGS: embed_ui
         run: |
           mkdir -p "$BINDIR"
-          make -j $(nproc) VERSION="${{ steps.meta.outputs.VERSION }}" "${{ steps.meta.outputs.TARGET }}"
+          if [ "${{ steps.meta.outputs.TARGET }}" = "all" ]; then
+            make -j 2 VERSION="${{ steps.meta.outputs.VERSION }}" linux-amd64.gz linux-arm64.gz darwin-amd64.gz darwin-arm64.gz windows-amd64.zip windows-arm64.zip
+          else
+            make -j 2 VERSION="${{ steps.meta.outputs.VERSION }}" releases
+          fi
 
       - name: Upload Release
         uses: ncipollo/release-action@v1.14.0

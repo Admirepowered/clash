@@ -21,6 +21,7 @@ import (
 	"github.com/Dreamacro/clash/dns"
 	"github.com/Dreamacro/clash/listener"
 	authStore "github.com/Dreamacro/clash/listener/auth"
+	"github.com/Dreamacro/clash/listener/tun"
 	"github.com/Dreamacro/clash/log"
 	"github.com/Dreamacro/clash/tunnel"
 )
@@ -78,6 +79,18 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateDNS(cfg.DNS)
 	updateExperimental(cfg)
 	updateTunnels(cfg.Tunnels)
+	updateTun(cfg.Tun)
+}
+
+func updateTun(cfg tun.Config) {
+	if err := tun.ReCreate(cfg, tunnel.TCPIn(), tunnel.UDPIn()); err != nil {
+		log.Errorln("Start TUN error: %s", err.Error())
+	}
+}
+
+// Shutdown releases runtime resources such as TUN routes/adapter on exit.
+func Shutdown() {
+	tun.Close()
 }
 
 func GetGeneral() *config.General {
