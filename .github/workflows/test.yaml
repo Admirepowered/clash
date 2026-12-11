@@ -1,67 +1,63 @@
 name: Test
 
-on: [push, pull_request, workflow_call, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
 permissions:
-      contents: write
+  contents: read
+
 jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          check-latest: true
-          go-version: '1.21'
+          go-version-file: go.mod
+          cache: true
 
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v3
-
-      - name: Cache go module
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-
-      - name: Get dependencies, run test
-        run: |
-          go test ./...
+      - name: Run tests
+        run: go test ./...
 
   build-test:
     name: Build Test
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          check-latest: true
-          go-version: '1.21'
+          go-version-file: go.mod
+          cache: true
 
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v3
-
-      - name: Cache go module
-        uses: actions/cache@v3
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+          node-version: '22'
 
-      - name: Build
+      - name: Build Control UI
+        working-directory: ui/src
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Build binaries with embedded UI
         env:
           NAME: clash
           BINDIR: bin
-        run: make -j $(go run ./test/main.go) all
+          BUILDTAGS: embed_ui
+        run: make -j $(nproc) all
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gobuild
+          name: clash-build
           path: bin/*

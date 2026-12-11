@@ -1,53 +1,87 @@
 name: Release
-on: [push]
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release Tag (留空则自动使用最新 tag 或 commit 版本)'
+        required: false
+        type: string
+        default: ''
+      target:
+        description: '构建范围: all (linux/darwin/windows amd64) 或 releases (全平台压缩包)'
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - releases
+  push:
+    tags:
+      - 'v*'
 
 permissions:
   contents: write
+
 jobs:
-  build:
+  release:
+    name: Build & Release
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          check-latest: true
-          go-version: '1.21'
+          go-version-file: go.mod
+          cache: true
 
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v3
-      - name: Check Permissions
-        run: gh api /repos/${{ github.repository }} --method GET
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Get Git Tag Version
-        id: parse_version
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Control UI
+        working-directory: ui/src
         run: |
-          VERSION=$(git describe --tags 2>/dev/null || echo "v0.0.0")
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          npm install --no-audit --no-fund
+          npm run build
 
-      - name: Cache go module
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+      - name: Resolve Version & Target
+        id: meta
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              TAG="$(git describe --tags --abbrev=7 2>/dev/null || echo "v0.0.0-$(git rev-parse --short HEAD)")"
+            fi
+          fi
+          TARGET="${{ inputs.target }}"
+          if [ -z "$TARGET" ]; then
+            TARGET="releases"
+          fi
+          echo "VERSION=$TAG" >> "$GITHUB_OUTPUT"
+          echo "TARGET=$TARGET" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           NAME: clash
           BINDIR: bin
-        run: make -j $(go run ./test/main.go) releases
+          BUILDTAGS: embed_ui
+        run: |
+          mkdir -p "$BINDIR"
+          make -j $(nproc) VERSION="${{ steps.meta.outputs.VERSION }}" "${{ steps.meta.outputs.TARGET }}"
 
       - name: Upload Release
         uses: ncipollo/release-action@v1.14.0
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ steps.parse_version.outputs.VERSION }}
+          tag: ${{ steps.meta.outputs.VERSION }}
           artifacts: |
             bin/*
           generateReleaseNotes: true
