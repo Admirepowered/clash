@@ -1,6 +1,8 @@
 package route
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -87,4 +89,48 @@ func TestStartStopRestart(t *testing.T) {
 	go Start(addr, "s2")
 	waitReachable("s2")
 	_ = Stop()
+}
+
+func TestStreamRecentLogs(t *testing.T) {
+	recentLogsMu.Lock()
+	recentLogsBuf = nil
+	recentLogsMu.Unlock()
+
+	appendRecentLog("info", "clash", "initial buffered line")
+
+	srv := httptest.NewServer(http.HandlerFunc(getRecentLogs))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/logs/recent?stream=1", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("stream request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() {
+		t.Fatalf("expected initial line, err=%v", scanner.Err())
+	}
+	if !strings.Contains(scanner.Text(), "initial buffered line") {
+		t.Fatalf("unexpected initial line: %q", scanner.Text())
+	}
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		RecordServiceLog("info", "live streamed line")
+	}()
+
+	if !scanner.Scan() {
+		t.Fatalf("expected live streamed line, err=%v", scanner.Err())
+	}
+	if !strings.Contains(scanner.Text(), "live streamed line") {
+		t.Fatalf("unexpected live line: %q", scanner.Text())
+	}
 }
