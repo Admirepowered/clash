@@ -16,6 +16,10 @@ const (
 	RuleConfigIPSet         RuleConfig = "IPSET"
 	RuleConfigRuleSet       RuleConfig = "RULE-SET"
 	RuleConfigScript        RuleConfig = "SCRIPT"
+	RuleConfigNetwork       RuleConfig = "NETWORK"
+	RuleConfigAND           RuleConfig = "AND"
+	RuleConfigOR            RuleConfig = "OR"
+	RuleConfigNOT           RuleConfig = "NOT"
 	RuleConfigMatch         RuleConfig = "MATCH"
 )
 
@@ -36,6 +40,10 @@ const (
 	Process
 	ProcessPath
 	IPSet
+	Network
+	AND
+	OR
+	NOT
 	MATCH
 )
 
@@ -67,6 +75,14 @@ func (rt RuleType) String() string {
 		return "ProcessPath"
 	case IPSet:
 		return "IPSet"
+	case Network:
+		return "Network"
+	case AND:
+		return "AND"
+	case OR:
+		return "OR"
+	case NOT:
+		return "NOT"
 	case MATCH:
 		return "Match"
 	default:

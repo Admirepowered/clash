@@ -42,6 +42,14 @@ func ParseRule(tp, payload, target string, params []string) (C.Rule, error) {
 	case C.RuleConfigIPSet:
 		noResolve := HasNoResolve(params)
 		parsed, parseErr = NewIPSet(payload, target, noResolve)
+	case C.RuleConfigNetwork:
+		parsed, parseErr = NewNetwork(payload, target)
+	case C.RuleConfigAND:
+		parsed, parseErr = NewLogic(C.AND, payload, target)
+	case C.RuleConfigOR:
+		parsed, parseErr = NewLogic(C.OR, payload, target)
+	case C.RuleConfigNOT:
+		parsed, parseErr = NewLogic(C.NOT, payload, target)
 	case C.RuleConfigMatch:
 		parsed = NewMatch(target)
 	case C.RuleConfigRuleSet, C.RuleConfigScript:

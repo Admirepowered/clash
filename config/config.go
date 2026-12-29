@@ -481,7 +481,7 @@ func parseRules(cfg *RawConfig, proxies map[string]C.Proxy) ([]C.Rule, error) {
 
 	// parse rules
 	for idx, line := range rulesConfig {
-		rule := trimArr(strings.Split(line, ","))
+		rule := trimArr(R.SplitRuleLine(line))
 		var (
 			payload string
 			target  string
