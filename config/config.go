@@ -260,6 +260,7 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 		},
 		Tun: tun.Config{
 			Enable:              false,
+			Driver:              "wintun",
 			Device:              "Clash",
 			MTU:                 9000,
 			Inet4Address:        "198.18.0.1/30",

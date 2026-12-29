@@ -4,6 +4,6 @@ package tun
 
 import "errors"
 
-func openWintunDevice(_ Config) (tunDevice, error) {
-	return nil, errors.New("wintun TUN driver is only supported on Windows")
+func openTunDevice(_ Config) (tunDevice, error) {
+	return nil, errors.New("TUN (wintun/tap-windows6) driver is only supported on Windows")
 }

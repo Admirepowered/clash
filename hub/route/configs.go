@@ -52,7 +52,8 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		LogLevel    *log.LogLevel      `json:"log-level"`
 		IPv6        *bool              `json:"ipv6"`
 		Tun         *struct {
-			Enable *bool `json:"enable"`
+			Enable *bool   `json:"enable"`
+			Driver *string `json:"driver"`
 		} `json:"tun"`
 	}{}
 	if err := render.DecodeJSON(r.Body, &general); err != nil {
@@ -90,9 +91,14 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 
 	listener.ReCreatePortsListeners(*ports, tunnel.TCPIn(), tunnel.UDPIn())
 
-	if general.Tun != nil && general.Tun.Enable != nil {
+	if general.Tun != nil && (general.Tun.Enable != nil || general.Tun.Driver != nil) {
 		tunCfg := tun.GetConfig()
-		tunCfg.Enable = *general.Tun.Enable
+		if general.Tun.Driver != nil && *general.Tun.Driver != "" {
+			tunCfg.Driver = *general.Tun.Driver
+		}
+		if general.Tun.Enable != nil {
+			tunCfg.Enable = *general.Tun.Enable
+		}
 		if err := tun.ReCreate(tunCfg, tunnel.TCPIn(), tunnel.UDPIn()); err != nil {
 			render.Status(r, http.StatusInternalServerError)
 			render.JSON(w, r, newError(err.Error()))

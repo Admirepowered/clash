@@ -31,9 +31,10 @@ import (
 
 const defaultNICID = tcpip.NICID(1)
 
-// Config configures the minimal Wintun TUN listener.
+// Config configures the minimal TUN listener (wintun or tap-windows6).
 type Config struct {
 	Enable              bool     `yaml:"enable" json:"enable"`
+	Driver              string   `yaml:"driver" json:"driver"`
 	Device              string   `yaml:"device" json:"device"`
 	MTU                 int      `yaml:"mtu" json:"mtu"`
 	Inet4Address        string   `yaml:"inet4-address" json:"inet4-address"`
@@ -44,6 +45,9 @@ type Config struct {
 }
 
 func (c *Config) fillDefaults() {
+	if c.Driver == "" {
+		c.Driver = "wintun"
+	}
 	if c.Device == "" {
 		c.Device = "Clash"
 	}
@@ -106,7 +110,7 @@ func ReCreate(cfg Config, tcpIn chan<- C.ConnContext, udpIn chan<- *inbound.Pack
 		return err
 	}
 	current = inst
-	log.Infoln("TUN (Wintun) listening on %s (%s, mtu=%d)", cfg.Device, cfg.Inet4Address, cfg.MTU)
+	log.Infoln("TUN (%s) listening on %s (%s, mtu=%d)", cfg.Driver, cfg.Device, cfg.Inet4Address, cfg.MTU)
 	return nil
 }
 
@@ -122,7 +126,7 @@ func Close() {
 }
 
 func startInstance(cfg Config, tcpIn chan<- C.ConnContext, udpIn chan<- *inbound.PacketAdapter) (*instance, error) {
-	dev, err := openWintunDevice(cfg)
+	dev, err := openTunDevice(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +269,7 @@ func (i *instance) close() {
 		i.ep.Close()
 		i.stk.Close()
 		_ = i.dev.Close()
-		log.Infoln("TUN (Wintun) closed")
+		log.Infoln("TUN (%s) closed", i.cfg.Driver)
 	})
 }
 

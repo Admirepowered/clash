@@ -36,6 +36,17 @@ type wintunDevice struct {
 	closed      chan struct{}
 }
 
+func openTunDevice(cfg Config) (tunDevice, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Driver)) {
+	case "", "wintun":
+		return openWintunDevice(cfg)
+	case "tap", "tap-windows", "tap-windows6":
+		return openTapWindowsDevice(cfg)
+	default:
+		return nil, fmt.Errorf("unsupported tun driver %q (supported: wintun, tap)", cfg.Driver)
+	}
+}
+
 func openWintunDevice(cfg Config) (tunDevice, error) {
 	if err := ensureWintunDLL(); err != nil {
 		return nil, err
@@ -80,53 +91,62 @@ func openWintunDevice(cfg Config) (tunDevice, error) {
 		closed:      make(chan struct{}),
 	}
 
-	if err := dev.configureNetwork(prefix, cfg.MTU); err != nil {
+	ifIndex, err := configureTunNetwork(dev.ifaceName, prefix, cfg.MTU, cfg.AutoRoute)
+	if err != nil {
 		_ = dev.Close()
 		return nil, err
 	}
+	dev.ifIndex = ifIndex
 
 	return dev, nil
 }
 
-func (d *wintunDevice) configureNetwork(prefix netip.Prefix, mtu int) error {
+func configureTunNetwork(ifaceName string, prefix netip.Prefix, mtu int, autoRoute bool) (int, error) {
 	ip := prefix.Addr().String()
 	mask := net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
 
-	// Set IPv4 address on Wintun adapter.
+	// Set IPv4 address on TUN adapter.
 	if err := runHiddenCmd("netsh", "interface", "ip", "set", "address",
-		fmt.Sprintf("name=%s", d.ifaceName), "static", ip, mask); err != nil {
-		return fmt.Errorf("tun set ip: %w", err)
+		fmt.Sprintf("name=%s", ifaceName), "static", ip, mask); err != nil {
+		return 0, fmt.Errorf("tun set ip: %w", err)
 	}
 
 	// Set MTU (best effort).
 	_ = runHiddenCmd("netsh", "interface", "ipv4", "set", "subinterface",
-		d.ifaceName, fmt.Sprintf("mtu=%d", mtu), "store=active")
+		ifaceName, fmt.Sprintf("mtu=%d", mtu), "store=active")
 
 	// Set DNS on TUN interface to peer IP (e.g. 198.18.0.2) so Windows sends DNS queries into TUN.
 	dnsIP := prefix.Addr().Next().String()
 	_ = runHiddenCmd("netsh", "interface", "ip", "set", "dns",
-		fmt.Sprintf("name=%s", d.ifaceName), "static", dnsIP, "validate=no")
+		fmt.Sprintf("name=%s", ifaceName), "static", dnsIP, "validate=no")
 
 	// Find interface index for routing.
-	if netIf, err := net.InterfaceByName(d.ifaceName); err == nil {
-		d.ifIndex = netIf.Index
+	var ifIndex int
+	if netIf, err := net.InterfaceByName(ifaceName); err == nil {
+		ifIndex = netIf.Index
 	}
 
-	if d.autoRoute {
-		if d.ifIndex == 0 {
-			return errors.New("tun auto-route: failed to resolve wintun interface index")
+	if autoRoute {
+		if ifIndex == 0 {
+			return 0, errors.New("tun auto-route: failed to resolve tun interface index")
 		}
-		ifStr := strconv.Itoa(d.ifIndex)
+		ifStr := strconv.Itoa(ifIndex)
 		// Split default route 0.0.0.0/1 + 128.0.0.0/1 overrides default gateway cleanly without deleting it.
 		if err := runHiddenCmd("route", "add", "0.0.0.0", "mask", "128.0.0.0", "0.0.0.0", "metric", "5", "if", ifStr); err != nil {
-			return fmt.Errorf("tun add route 0.0.0.0/1: %w", err)
+			return 0, fmt.Errorf("tun add route 0.0.0.0/1: %w", err)
 		}
 		if err := runHiddenCmd("route", "add", "128.0.0.0", "mask", "128.0.0.0", "0.0.0.0", "metric", "5", "if", ifStr); err != nil {
 			_ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0", "if", ifStr)
-			return fmt.Errorf("tun add route 128.0.0.0/1: %w", err)
+			return 0, fmt.Errorf("tun add route 128.0.0.0/1: %w", err)
 		}
 	}
-	return nil
+	return ifIndex, nil
+}
+
+func cleanupTunRoutes(ifIndex int) {
+	ifStr := strconv.Itoa(ifIndex)
+	_ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0", "if", ifStr)
+	_ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0", "if", ifStr)
 }
 
 func (d *wintunDevice) ReadPacket() ([]byte, func(), error) {
@@ -162,9 +182,7 @@ func (d *wintunDevice) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.closed)
 		if d.autoRoute && d.ifIndex != 0 {
-			ifStr := strconv.Itoa(d.ifIndex)
-			_ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0", "if", ifStr)
-			_ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0", "if", ifStr)
+			cleanupTunRoutes(d.ifIndex)
 		}
 		d.session.End()
 		_ = d.adapter.Close()
