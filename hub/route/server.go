@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -23,8 +25,10 @@ import (
 )
 
 var (
+	serverMu     sync.Mutex
 	serverSecret = ""
 	serverAddr   = ""
+	httpServer   *http.Server
 
 	uiPath = ""
 
@@ -45,12 +49,14 @@ func SetUIPath(path string) {
 }
 
 func Start(addr string, secret string) {
-	if serverAddr != "" {
+	serverMu.Lock()
+	if httpServer != nil || serverAddr != "" {
+		serverMu.Unlock()
 		return
 	}
-
 	serverAddr = addr
 	serverSecret = secret
+	serverMu.Unlock()
 
 	startRecentLogCollector()
 
@@ -97,14 +103,48 @@ func Start(addr string, secret string) {
 
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
+		serverMu.Lock()
+		if httpServer == nil {
+			serverAddr = ""
+		}
+		serverMu.Unlock()
 		log.Errorln("External controller listen error: %s", err)
 		return
 	}
+
+	srv := &http.Server{Handler: r}
+	serverMu.Lock()
+	httpServer = srv
 	serverAddr = l.Addr().String()
-	log.Infoln("RESTful API listening at: %s (UI: http://%s/ui/)", serverAddr, serverAddr)
-	if err = http.Serve(l, r); err != nil {
+	listeningAddr := serverAddr
+	serverMu.Unlock()
+
+	log.Infoln("RESTful API listening at: %s (UI: http://%s/ui/)", listeningAddr, listeningAddr)
+	err = srv.Serve(l)
+
+	serverMu.Lock()
+	if httpServer == srv {
+		httpServer = nil
+		serverAddr = ""
+	}
+	serverMu.Unlock()
+
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Errorln("External controller serve error: %s", err)
 	}
+}
+
+// Stop closes the running external controller HTTP server so Start can be called again cleanly.
+func Stop() error {
+	serverMu.Lock()
+	srv := httpServer
+	httpServer = nil
+	serverAddr = ""
+	serverMu.Unlock()
+	if srv != nil {
+		return srv.Close()
+	}
+	return nil
 }
 
 func safeEuqal(a, b string) bool {
