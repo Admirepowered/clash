@@ -170,14 +170,18 @@ func updateHosts(tree *trie.DomainTrie) {
 func updateProxies(proxies map[string]C.Proxy, providers map[string]provider.ProxyProvider) {
 	oldProxies := tunnel.Proxies()
 	tunnel.UpdateProxies(proxies, providers)
-	for _, p := range oldProxies {
-		if ap, ok := p.(*adapter.Proxy); ok {
-			if closer, ok := ap.ProxyAdapter.(io.Closer); ok {
-				_ = closer.Close()
+	if len(oldProxies) > 0 {
+		go func(stale map[string]C.Proxy) {
+			for _, p := range stale {
+				if ap, ok := p.(*adapter.Proxy); ok {
+					if closer, ok := ap.ProxyAdapter.(io.Closer); ok {
+						_ = closer.Close()
+					}
+				} else if closer, ok := p.(io.Closer); ok {
+					_ = closer.Close()
+				}
 			}
-		} else if closer, ok := p.(io.Closer); ok {
-			_ = closer.Close()
-		}
+		}(oldProxies)
 	}
 }
 
