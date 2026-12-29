@@ -14,6 +14,7 @@ import (
 	"github.com/Dreamacro/clash/adapter/provider"
 	"github.com/Dreamacro/clash/component/auth"
 	"github.com/Dreamacro/clash/component/fakeip"
+	"github.com/Dreamacro/clash/component/resolver"
 	"github.com/Dreamacro/clash/component/trie"
 	C "github.com/Dreamacro/clash/constant"
 	providerTypes "github.com/Dreamacro/clash/constant/provider"
@@ -208,7 +209,7 @@ type RawConfig struct {
 	Tunnels            []Tunnel     `yaml:"tunnels"`
 
 	ProxyProvider map[string]map[string]any `yaml:"proxy-providers"`
-	Hosts         map[string]string         `yaml:"hosts"`
+	Hosts         map[string]any            `yaml:"hosts"`
 	Inbounds      []C.Inbound               `yaml:"inbounds"`
 	Tun           tun.Config                `yaml:"tun"`
 	DNS           RawDNS                    `yaml:"dns"`
@@ -237,7 +238,7 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 		Mode:           T.Rule,
 		Authentication: []string{},
 		LogLevel:       log.INFO,
-		Hosts:          map[string]string{},
+		Hosts:          map[string]any{},
 		Rule:           []string{},
 		Proxy:          []map[string]any{},
 		ProxyGroup:     []map[string]any{},
@@ -528,12 +529,12 @@ func parseHosts(cfg *RawConfig) (*trie.DomainTrie, error) {
 	}
 
 	if len(cfg.Hosts) != 0 {
-		for domain, ipStr := range cfg.Hosts {
-			ip := net.ParseIP(ipStr)
-			if ip == nil {
-				return nil, fmt.Errorf("%s is not a valid IP", ipStr)
+		for domain, rawVal := range cfg.Hosts {
+			hv, err := resolver.ParseHostValue(rawVal)
+			if err != nil {
+				return nil, err
 			}
-			tree.Insert(domain, ip)
+			tree.Insert(domain, hv)
 		}
 	}
 

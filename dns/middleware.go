@@ -7,6 +7,7 @@ import (
 
 	"github.com/Dreamacro/clash/common/cache"
 	"github.com/Dreamacro/clash/component/fakeip"
+	"github.com/Dreamacro/clash/component/resolver"
 	"github.com/Dreamacro/clash/component/trie"
 	C "github.com/Dreamacro/clash/constant"
 	"github.com/Dreamacro/clash/context"
@@ -29,36 +30,67 @@ func withHosts(hosts *trie.DomainTrie) middleware {
 				return next(ctx, r)
 			}
 
-			record := hosts.Search(strings.TrimRight(q.Name, "."))
-			if record == nil {
+			domain := strings.TrimRight(q.Name, ".")
+			ips, alias, matched := resolver.ResolveHosts(hosts, domain)
+			if !matched {
 				return next(ctx, r)
 			}
 
-			ip := record.Data.(net.IP)
-			msg := r.Copy()
+			if len(ips) > 0 {
+				msg := r.Copy()
+				switch q.Qtype {
+				case D.TypeA:
+					for _, v4 := range resolver.FilterIPv4(ips) {
+						rr := &D.A{}
+						rr.Hdr = D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: dnsDefaultTTL}
+						rr.A = v4
+						msg.Answer = append(msg.Answer, rr)
+					}
+				case D.TypeAAAA:
+					for _, v6 := range resolver.FilterIPv6(ips) {
+						rr := &D.AAAA{}
+						rr.Hdr = D.RR_Header{Name: q.Name, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: dnsDefaultTTL}
+						rr.AAAA = v6
+						msg.Answer = append(msg.Answer, rr)
+					}
+				}
+				if len(msg.Answer) == 0 {
+					return next(ctx, r)
+				}
 
-			if v4 := ip.To4(); v4 != nil && q.Qtype == D.TypeA {
-				rr := &D.A{}
-				rr.Hdr = D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: dnsDefaultTTL}
-				rr.A = v4
+				ctx.SetType(context.DNSTypeHost)
+				msg.SetRcode(r, D.RcodeSuccess)
+				msg.Authoritative = true
+				msg.RecursionAvailable = true
 
-				msg.Answer = []D.RR{rr}
-			} else if v6 := ip.To16(); v6 != nil && q.Qtype == D.TypeAAAA {
-				rr := &D.AAAA{}
-				rr.Hdr = D.RR_Header{Name: q.Name, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: dnsDefaultTTL}
-				rr.AAAA = v6
-
-				msg.Answer = []D.RR{rr}
-			} else {
-				return next(ctx, r)
+				return msg, nil
 			}
 
-			ctx.SetType(context.DNSTypeHost)
-			msg.SetRcode(r, D.RcodeSuccess)
-			msg.Authoritative = true
-			msg.RecursionAvailable = true
+			if alias != "" && !strings.EqualFold(alias, domain) {
+				subReq := r.Copy()
+				subReq.Question[0].Name = D.Fqdn(alias)
+				resp, err := next(ctx, subReq)
+				if err != nil {
+					return resp, err
+				}
+				msg := resp.Copy()
+				msg.Id = r.Id
+				msg.Question = append([]D.Question(nil), r.Question...)
+				cname := &D.CNAME{
+					Hdr: D.RR_Header{
+						Name:   q.Name,
+						Rrtype: D.TypeCNAME,
+						Class:  D.ClassINET,
+						Ttl:    dnsDefaultTTL,
+					},
+					Target: D.Fqdn(alias),
+				}
+				msg.Answer = append([]D.RR{cname}, msg.Answer...)
+				ctx.SetType(context.DNSTypeHost)
+				return msg, nil
+			}
 
-			return msg, nil
+			return next(ctx, r)
 		}
 	}
 }

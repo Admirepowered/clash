@@ -47,9 +47,12 @@ type Resolver interface {
 
 // LookupIPv4 with a host, return ipv4 list
 func LookupIPv4(ctx context.Context, host string) ([]net.IP, error) {
-	if node := DefaultHosts.Search(host); node != nil {
-		if ip := node.Data.(net.IP).To4(); ip != nil {
-			return []net.IP{ip}, nil
+	if ips, alias, matched := ResolveHosts(DefaultHosts, host); matched {
+		if v4 := FilterIPv4(ips); len(v4) > 0 {
+			return v4, nil
+		}
+		if alias != "" {
+			host = alias
 		}
 	}
 
@@ -94,9 +97,12 @@ func LookupIPv6(ctx context.Context, host string) ([]net.IP, error) {
 		return nil, ErrIPv6Disabled
 	}
 
-	if node := DefaultHosts.Search(host); node != nil {
-		if ip := node.Data.(net.IP).To16(); ip != nil {
-			return []net.IP{ip}, nil
+	if ips, alias, matched := ResolveHosts(DefaultHosts, host); matched {
+		if v6 := FilterIPv6(ips); len(v6) > 0 {
+			return v6, nil
+		}
+		if alias != "" {
+			host = alias
 		}
 	}
 
@@ -137,8 +143,18 @@ func ResolveIPv6(host string) (net.IP, error) {
 
 // LookupIPWithResolver same as ResolveIP, but with a resolver
 func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]net.IP, error) {
-	if node := DefaultHosts.Search(host); node != nil {
-		return []net.IP{node.Data.(net.IP)}, nil
+	if ips, alias, matched := ResolveHosts(DefaultHosts, host); matched {
+		if len(ips) > 0 {
+			if DisableIPv6 {
+				if v4 := FilterIPv4(ips); len(v4) > 0 {
+					return v4, nil
+				}
+			}
+			return ips, nil
+		}
+		if alias != "" {
+			host = alias
+		}
 	}
 
 	if r != nil {

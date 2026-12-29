@@ -13,6 +13,11 @@ import (
 	regexp "github.com/dlclark/regexp2"
 )
 
+const (
+	defaultHealthCheckURL      = "http://www.gstatic.com/generate_204"
+	defaultHealthCheckInterval = 300
+)
+
 var (
 	errFormat            = errors.New("format error")
 	errType              = errors.New("unsupport type")
@@ -88,8 +93,11 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 			providers = append(providers, pd)
 			providersMap[groupName] = pd
 		} else {
-			if groupOption.URL == "" || groupOption.Interval == 0 {
-				return nil, fmt.Errorf("%s: %w", groupName, errMissHealthCheck)
+			if groupOption.URL == "" {
+				groupOption.URL = defaultHealthCheckURL
+			}
+			if groupOption.Interval <= 0 {
+				groupOption.Interval = defaultHealthCheckInterval
 			}
 
 			hc := provider.NewHealthCheck(ps, groupOption.URL, uint(groupOption.Interval), groupOption.Lazy)
