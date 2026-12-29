@@ -52,6 +52,8 @@ func Start(addr string, secret string) {
 	serverAddr = addr
 	serverSecret = secret
 
+	startRecentLogCollector()
+
 	r := chi.NewRouter()
 
 	cors := cors.New(cors.Options{
@@ -67,6 +69,7 @@ func Start(addr string, secret string) {
 
 		r.Get("/", hello)
 		r.Get("/logs", getLogs)
+		r.Get("/logs/recent", getRecentLogs)
 		r.Get("/traffic", traffic)
 		r.Get("/version", version)
 		r.Mount("/configs", configRouter())
@@ -117,9 +120,9 @@ func authentication(next http.Handler) http.Handler {
 			return
 		}
 
-		// Browser websocket not support custom header
-		if websocket.IsWebSocketUpgrade(r) && r.URL.Query().Get("token") != "" {
-			token := r.URL.Query().Get("token")
+		// Allow ?token= query auth for WebSockets and direct browser access to /logs/recent
+		if token := r.URL.Query().Get("token"); token != "" &&
+			(websocket.IsWebSocketUpgrade(r) || r.URL.Path == "/logs/recent" || r.URL.Path == "/logs") {
 			if !safeEuqal(token, serverSecret) {
 				render.Status(r, http.StatusUnauthorized)
 				render.JSON(w, r, ErrUnauthorized)
