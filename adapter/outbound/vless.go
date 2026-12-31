@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Dreamacro/clash/component/dialer"
 	"github.com/Dreamacro/clash/component/resolver"
@@ -17,6 +19,7 @@ import (
 	"github.com/Dreamacro/clash/transport/socks5"
 	"github.com/Dreamacro/clash/transport/vless"
 	"github.com/Dreamacro/clash/transport/vmess"
+	"github.com/Dreamacro/clash/transport/xhttp"
 
 	"golang.org/x/net/http2"
 )
@@ -31,6 +34,72 @@ type Vless struct {
 	gunTLSConfig *ctls.Config
 	gunConfig    *gun.Config
 	transport    *http2.Transport
+
+	// for xhttp
+	xhttpClient *xhttp.Client
+	xhttpUseTLS bool
+	xhttpALPN   []string
+}
+
+type XHTTPReuseSettings struct {
+	MaxConcurrency   string `proxy:"max-concurrency,omitempty"`
+	MaxConnections   string `proxy:"max-connections,omitempty"`
+	CMaxReuseTimes   string `proxy:"c-max-reuse-times,omitempty"`
+	HMaxRequestTimes string `proxy:"h-max-request-times,omitempty"`
+	HMaxReusableSecs string `proxy:"h-max-reusable-secs,omitempty"`
+	HKeepAlivePeriod int    `proxy:"h-keep-alive-period,omitempty"`
+}
+
+type XHTTPDownloadSettings struct {
+	Path              string              `proxy:"path,omitempty"`
+	Host              string              `proxy:"host,omitempty"`
+	Headers           map[string]string   `proxy:"headers,omitempty"`
+	NoGRPCHeader      bool                `proxy:"no-grpc-header,omitempty"`
+	XPaddingBytes     string              `proxy:"x-padding-bytes,omitempty"`
+	XPaddingObfsMode  bool                `proxy:"x-padding-obfs-mode,omitempty"`
+	XPaddingKey       string              `proxy:"x-padding-key,omitempty"`
+	XPaddingHeader    string              `proxy:"x-padding-header,omitempty"`
+	XPaddingPlacement string              `proxy:"x-padding-placement,omitempty"`
+	XPaddingMethod    string              `proxy:"x-padding-method,omitempty"`
+	ReuseSettings     *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"`
+	Server            string              `proxy:"server,omitempty"`
+	Port              int                 `proxy:"port,omitempty"`
+	TLS               *bool               `proxy:"tls,omitempty"`
+	ALPN              []string            `proxy:"alpn,omitempty"`
+	ServerName        string              `proxy:"servername,omitempty"`
+	SkipCertVerify    *bool               `proxy:"skip-cert-verify,omitempty"`
+	Fingerprint       string              `proxy:"fingerprint,omitempty"`
+	ClientFingerprint string              `proxy:"client-fingerprint,omitempty"`
+	RealityOpts       RealityOptions      `proxy:"reality-opts,omitempty"`
+}
+
+type XHTTPOptions struct {
+	Path                      string                 `proxy:"path,omitempty"`
+	Host                      string                 `proxy:"host,omitempty"`
+	Mode                      string                 `proxy:"mode,omitempty"`
+	Headers                   map[string]string      `proxy:"headers,omitempty"`
+	NoGRPCHeader              bool                   `proxy:"no-grpc-header,omitempty"`
+	XPaddingBytes             string                 `proxy:"x-padding-bytes,omitempty"`
+	XPaddingObfsMode          bool                   `proxy:"x-padding-obfs-mode,omitempty"`
+	XPaddingKey               string                 `proxy:"x-padding-key,omitempty"`
+	XPaddingHeader            string                 `proxy:"x-padding-header,omitempty"`
+	XPaddingPlacement         string                 `proxy:"x-padding-placement,omitempty"`
+	XPaddingMethod            string                 `proxy:"x-padding-method,omitempty"`
+	UplinkHTTPMethod          string                 `proxy:"uplink-http-method,omitempty"`
+	SessionPlacement          string                 `proxy:"session-placement,omitempty"`
+	SessionKey                string                 `proxy:"session-key,omitempty"`
+	SessionTable              string                 `proxy:"session-table,omitempty"`
+	SessionLength             string                 `proxy:"session-length,omitempty"`
+	SeqPlacement              string                 `proxy:"seq-placement,omitempty"`
+	SeqKey                    string                 `proxy:"seq-key,omitempty"`
+	UplinkDataPlacement       string                 `proxy:"uplink-data-placement,omitempty"`
+	UplinkDataKey             string                 `proxy:"uplink-data-key,omitempty"`
+	UplinkChunkSize           string                 `proxy:"uplink-chunk-size,omitempty"`
+	ScMaxEachPostBytes        string                 `proxy:"sc-max-each-post-bytes,omitempty"`
+	ScMinPostsIntervalMs      string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
+	MaxReceiveBufferPerStream int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
+	ReuseSettings             *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"`
+	DownloadSettings          *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
 }
 
 type VlessOption struct {
@@ -50,6 +119,7 @@ type VlessOption struct {
 	HTTP2Opts         HTTP2Options   `proxy:"h2-opts,omitempty"`
 	GrpcOpts          GrpcOptions    `proxy:"grpc-opts,omitempty"`
 	WSOpts            WSOptions      `proxy:"ws-opts,omitempty"`
+	XHTTPOpts         XHTTPOptions   `proxy:"xhttp-opts,omitempty"`
 	ServerName        string         `proxy:"servername,omitempty"`
 	SkipCertVerify    bool           `proxy:"skip-cert-verify,omitempty"`
 	Fingerprint       string         `proxy:"fingerprint,omitempty"`
@@ -135,6 +205,27 @@ func (v *Vless) streamTransport(c net.Conn) (net.Conn, net.Conn, error) {
 		c, err = vmess.StreamH2Conn(c, h2Opts)
 	case "grpc":
 		c, err = gun.StreamGunWithConnTLS(c, v.gunTLSConfig, v.gunConfig)
+	case "xhttp":
+		var once sync.Once
+		dialRaw := func(ctx context.Context) (net.Conn, error) {
+			var ret net.Conn
+			once.Do(func() {
+				ret = c
+			})
+			if ret == nil {
+				return nil, errors.New("xhttp single-conn transport already consumed")
+			}
+			return ret, nil
+		}
+		wrapTLS := func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
+			defaultALPN := []string{"http/1.1"}
+			if isH2 {
+				defaultALPN = []string{http2.NextProtoTLS}
+			}
+			return ctls.StreamTLSConn(ctx, raw, v.tlsConfig(host, defaultALPN))
+		}
+		rt := xhttp.NewTransport(dialRaw, wrapTLS, v.xhttpUseTLS, v.xhttpALPN, 0)
+		c, err = v.xhttpClient.DialWithTransport(context.Background(), rt)
 	default:
 		if v.option.TLS || v.reality != nil {
 			c, err = ctls.StreamTLSConn(nil, c, v.tlsConfig(host, nil))
@@ -155,6 +246,22 @@ func (v *Vless) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (_ C.Conn, err error) {
+	if v.xhttpClient != nil && len(opts) == 0 {
+		c, err := v.xhttpClient.Dial(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func(c net.Conn) {
+			safeConnClose(c, err)
+		}(c)
+
+		c, err = v.client.StreamConn(c, nil, parseVlessAddr(metadata, false))
+		if err != nil {
+			return nil, err
+		}
+		return NewConn(c, v), nil
+	}
+
 	if v.transport != nil && len(opts) == 0 {
 		c, err := gun.StreamGunWithTransport(v.transport, v.gunConfig)
 		if err != nil {
@@ -198,7 +305,16 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata, o
 	dst := parseVlessAddr(metadata, useXUDP)
 
 	var c net.Conn
-	if v.transport != nil && len(opts) == 0 {
+	if v.xhttpClient != nil && len(opts) == 0 {
+		c, err = v.xhttpClient.Dial(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func(c net.Conn) {
+			safeConnClose(c, err)
+		}(c)
+		c, err = v.client.StreamConn(c, nil, dst)
+	} else if v.transport != nil && len(opts) == 0 {
 		c, err = gun.StreamGunWithTransport(v.transport, v.gunConfig)
 		if err != nil {
 			return nil, err
@@ -253,8 +369,13 @@ func NewVless(option VlessOption) (*Vless, error) {
 		return nil, err
 	}
 
+	option.Network = strings.ToLower(strings.TrimSpace(option.Network))
+	if option.Network == "splithttp" {
+		option.Network = "xhttp"
+	}
+
 	switch option.Network {
-	case "", "tcp", "ws", "http", "h2", "grpc":
+	case "", "tcp", "ws", "http", "h2", "grpc", "xhttp":
 	default:
 		return nil, fmt.Errorf("vless unsupported network: %s", option.Network)
 	}
@@ -309,9 +430,192 @@ func NewVless(option VlessOption) (*Vless, error) {
 		v.gunTLSConfig = tlsConfig
 		v.gunConfig = gunConfig
 		v.transport = gun.NewHTTP2ClientWithTLS(dialFn, tlsConfig)
+	case "xhttp":
+		useTLS := option.TLS || realityCfg != nil
+		xHost := strings.TrimSpace(option.XHTTPOpts.Host)
+		if xHost == "" {
+			if option.ServerName != "" {
+				xHost = option.ServerName
+			} else {
+				xHost = option.Server
+			}
+		}
+
+		xCfg := &xhttp.Config{
+			Host:                 xHost,
+			Path:                 option.XHTTPOpts.Path,
+			Mode:                 option.XHTTPOpts.Mode,
+			Headers:              option.XHTTPOpts.Headers,
+			NoGRPCHeader:         option.XHTTPOpts.NoGRPCHeader,
+			XPaddingBytes:        option.XHTTPOpts.XPaddingBytes,
+			XPaddingObfsMode:     option.XHTTPOpts.XPaddingObfsMode,
+			XPaddingKey:          option.XHTTPOpts.XPaddingKey,
+			XPaddingHeader:       option.XHTTPOpts.XPaddingHeader,
+			XPaddingPlacement:    option.XHTTPOpts.XPaddingPlacement,
+			XPaddingMethod:       option.XHTTPOpts.XPaddingMethod,
+			UplinkHTTPMethod:     option.XHTTPOpts.UplinkHTTPMethod,
+			SessionPlacement:     option.XHTTPOpts.SessionPlacement,
+			SessionKey:           option.XHTTPOpts.SessionKey,
+			SessionTable:         option.XHTTPOpts.SessionTable,
+			SessionLength:        option.XHTTPOpts.SessionLength,
+			SeqPlacement:         option.XHTTPOpts.SeqPlacement,
+			SeqKey:               option.XHTTPOpts.SeqKey,
+			UplinkDataPlacement:  option.XHTTPOpts.UplinkDataPlacement,
+			UplinkDataKey:        option.XHTTPOpts.UplinkDataKey,
+			UplinkChunkSize:      option.XHTTPOpts.UplinkChunkSize,
+			ScMaxEachPostBytes:   option.XHTTPOpts.ScMaxEachPostBytes,
+			ScMinPostsIntervalMs: option.XHTTPOpts.ScMinPostsIntervalMs,
+			UseTLS:               useTLS,
+		}
+
+		keepAlive := time.Duration(0)
+		if option.XHTTPOpts.ReuseSettings != nil && option.XHTTPOpts.ReuseSettings.HKeepAlivePeriod != 0 {
+			keepAlive = time.Duration(option.XHTTPOpts.ReuseSettings.HKeepAlivePeriod) * time.Second
+		}
+
+		v.xhttpUseTLS = useTLS
+		v.xhttpALPN = option.ALPN
+
+		makeTransport := func() http.RoundTripper {
+			dialRaw := func(ctx context.Context) (net.Conn, error) {
+				c, err := dialer.DialContext(ctx, "tcp", v.addr, v.Base.DialOptions()...)
+				if err != nil {
+					return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
+				}
+				tcpKeepAlive(c)
+				return c, nil
+			}
+			wrapTLS := func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
+				defaultALPN := []string{"http/1.1"}
+				if isH2 {
+					defaultALPN = []string{http2.NextProtoTLS}
+				}
+				return ctls.StreamTLSConn(ctx, raw, v.tlsConfig(xHost, defaultALPN))
+			}
+			return xhttp.NewTransport(dialRaw, wrapTLS, useTLS, option.ALPN, keepAlive)
+		}
+
+		var makeDownloadTransport xhttp.TransportMaker
+		if ds := option.XHTTPOpts.DownloadSettings; ds != nil {
+			if strings.EqualFold(strings.TrimSpace(xCfg.Mode), "stream-one") {
+				return nil, fmt.Errorf(`vless xhttp mode "stream-one" cannot be used with download-settings`)
+			}
+			dlServer := ds.Server
+			if dlServer == "" {
+				dlServer = option.Server
+			}
+			dlPort := ds.Port
+			if dlPort == 0 {
+				dlPort = option.Port
+			}
+			dlAddr := net.JoinHostPort(dlServer, strconv.Itoa(dlPort))
+			dlReality, err := ds.RealityOpts.Parse()
+			if err != nil {
+				return nil, fmt.Errorf("vless xhttp download-settings: %w", err)
+			}
+			dlTLS := useTLS
+			if ds.TLS != nil {
+				dlTLS = *ds.TLS
+			}
+			if dlReality != nil {
+				dlTLS = true
+			}
+			dlSNI := ds.ServerName
+			if dlSNI == "" {
+				dlSNI = option.ServerName
+			}
+			if dlSNI == "" {
+				dlSNI = dlServer
+			}
+			dlHost := ds.Host
+			if dlHost == "" {
+				dlHost = xHost
+			}
+			dlSkipVerify := option.SkipCertVerify
+			if ds.SkipCertVerify != nil {
+				dlSkipVerify = *ds.SkipCertVerify
+			}
+			dlFP := ds.Fingerprint
+			if dlFP == "" {
+				dlFP = option.Fingerprint
+			}
+			dlClientFP := ds.ClientFingerprint
+			if dlClientFP == "" {
+				dlClientFP = option.ClientFingerprint
+			}
+			if !ctls.IsValidClientFingerprint(dlClientFP) {
+				return nil, fmt.Errorf("vless xhttp download-settings unsupported client-fingerprint: %s", dlClientFP)
+			}
+			dlALPN := ds.ALPN
+			if len(dlALPN) == 0 {
+				dlALPN = option.ALPN
+			}
+			dlCfg := *xCfg
+			dlCfg.Host = dlHost
+			if ds.Path != "" {
+				dlCfg.Path = ds.Path
+			}
+			if len(ds.Headers) > 0 {
+				dlCfg.Headers = ds.Headers
+			}
+			dlCfg.UseTLS = dlTLS
+			xCfg.DownloadConfig = &dlCfg
+
+			dlKeepAlive := keepAlive
+			if ds.ReuseSettings != nil && ds.ReuseSettings.HKeepAlivePeriod != 0 {
+				dlKeepAlive = time.Duration(ds.ReuseSettings.HKeepAlivePeriod) * time.Second
+			}
+
+			makeDownloadTransport = func() http.RoundTripper {
+				dialRaw := func(ctx context.Context) (net.Conn, error) {
+					c, err := dialer.DialContext(ctx, "tcp", dlAddr, v.Base.DialOptions()...)
+					if err != nil {
+						return nil, fmt.Errorf("%s connect error: %w", dlAddr, err)
+					}
+					tcpKeepAlive(c)
+					return c, nil
+				}
+				wrapTLS := func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
+					alpn := dlALPN
+					if len(alpn) == 0 {
+						if isH2 {
+							alpn = []string{http2.NextProtoTLS}
+						} else {
+							alpn = []string{"http/1.1"}
+						}
+					}
+					return ctls.StreamTLSConn(ctx, raw, &ctls.Config{
+						ServerName:        dlSNI,
+						SkipCertVerify:    dlSkipVerify,
+						NextProtos:        alpn,
+						Fingerprint:       dlFP,
+						ClientFingerprint: dlClientFP,
+						Reality:           dlReality,
+					})
+				}
+				return xhttp.NewTransport(dialRaw, wrapTLS, dlTLS, dlALPN, dlKeepAlive)
+			}
+		}
+
+		xClient, err := xhttp.NewClient(xCfg, makeTransport, makeDownloadTransport, realityCfg != nil)
+		if err != nil {
+			return nil, err
+		}
+		v.xhttpClient = xClient
 	}
 
 	return v, nil
+}
+
+// Close releases pooled HTTP/2 transports when the proxy is unloaded.
+func (v *Vless) Close() error {
+	if v.transport != nil {
+		v.transport.CloseIdleConnections()
+	}
+	if v.xhttpClient != nil {
+		return v.xhttpClient.Close()
+	}
+	return nil
 }
 
 func parseVlessAddr(metadata *C.Metadata, mux bool) *vless.DstAddr {

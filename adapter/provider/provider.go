@@ -12,6 +12,7 @@ import (
 	"github.com/Dreamacro/clash/common/singledo"
 	C "github.com/Dreamacro/clash/constant"
 	types "github.com/Dreamacro/clash/constant/provider"
+	"github.com/Dreamacro/clash/log"
 
 	regexp "github.com/dlclark/regexp2"
 	"github.com/samber/lo"
@@ -95,6 +96,11 @@ func (pp *proxySetProvider) setProxies(proxies []C.Proxy) {
 	}
 }
 
+func (pp *ProxySetProvider) Close() error {
+	stopProxyProvider(pp)
+	return nil
+}
+
 func stopProxyProvider(pd *ProxySetProvider) {
 	pd.healthCheck.close()
 	pd.fetcher.Destroy()
@@ -132,9 +138,11 @@ func NewProxySetProvider(name string, interval time.Duration, filter string, veh
 		}
 
 		proxies := []C.Proxy{}
+		var firstSkipErr error
 		for idx, mapping := range schema.Proxies {
-			if name, ok := mapping["name"].(string); ok && len(filter) > 0 {
-				matched, err := filterReg.MatchString(name)
+			proxyName, _ := mapping["name"].(string)
+			if proxyName != "" && len(filter) > 0 {
+				matched, err := filterReg.MatchString(proxyName)
 				if err != nil {
 					return nil, fmt.Errorf("regex filter failed: %w", err)
 				}
@@ -144,12 +152,19 @@ func NewProxySetProvider(name string, interval time.Duration, filter string, veh
 			}
 			proxy, err := adapter.ParseProxy(mapping)
 			if err != nil {
-				return nil, fmt.Errorf("proxy %d error: %w", idx, err)
+				log.Warnln("Provider %s: skip unsupported proxy[%d] (%s): %s", name, idx, proxyName, err.Error())
+				if firstSkipErr == nil {
+					firstSkipErr = fmt.Errorf("proxy %d (%s): %w", idx, proxyName, err)
+				}
+				continue
 			}
 			proxies = append(proxies, proxy)
 		}
 
 		if len(proxies) == 0 {
+			if firstSkipErr != nil {
+				return nil, fmt.Errorf("no supported proxies in provider %s: %w", name, firstSkipErr)
+			}
 			if len(filter) > 0 {
 				return nil, errors.New("doesn't match any proxy, please check your filter")
 			}
@@ -217,6 +232,11 @@ func (cp *compatibleProvider) Proxies() []C.Proxy {
 
 func (cp *compatibleProvider) Touch() {
 	cp.healthCheck.touch()
+}
+
+func (cp *CompatibleProvider) Close() error {
+	stopCompatibleProvider(cp)
+	return nil
 }
 
 func stopCompatibleProvider(pd *CompatibleProvider) {

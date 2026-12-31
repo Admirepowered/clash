@@ -92,6 +92,27 @@ ws-opts:
 			wantType: C.Vless,
 		},
 		{
+			name: "vless-xhttp-stream-one",
+			yaml: `
+name: vless-xhttp
+type: vless
+server: hk-river.example.com
+port: 443
+uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+network: xhttp
+tls: true
+udp: true
+skip-cert-verify: true
+client-fingerprint: firefox
+servername: www.bing.com
+xhttp-opts:
+  path: hk-river
+  mode: stream-one
+`,
+			wantType: C.Vless,
+			closer:   true,
+		},
+		{
 			name: "hysteria2-salamander",
 			yaml: `
 name: hy2

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -220,6 +221,28 @@ type RawConfig struct {
 	Rule          []string                  `yaml:"rules"`
 }
 
+// Close releases background resources (providers/healthchecks and closer proxies)
+// created by Parse, useful when validating a config without activating it.
+func (c *Config) Close() {
+	if c == nil {
+		return
+	}
+	for _, pd := range c.Providers {
+		if closer, ok := pd.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	for _, p := range c.Proxies {
+		if ap, ok := p.(*adapter.Proxy); ok {
+			if closer, ok := ap.ProxyAdapter.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		} else if closer, ok := p.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+}
+
 // Parse config
 func Parse(buf []byte) (*Config, error) {
 	rawCfg, err := UnmarshalRawConfig(buf)
@@ -296,14 +319,14 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		config.Tun.DNSListen = rawCfg.DNS.Listen
 	}
 
-	proxies, providers, err := parseProxies(rawCfg)
+	proxies, providers, skippedProxies, err := parseProxies(rawCfg)
 	if err != nil {
 		return nil, err
 	}
 	config.Proxies = proxies
 	config.Providers = providers
 
-	rules, err := parseRules(rawCfg, proxies)
+	rules, err := parseRules(rawCfg, proxies, skippedProxies)
 	if err != nil {
 		return nil, err
 	}
@@ -369,9 +392,10 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	}, nil
 }
 
-func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]providerTypes.ProxyProvider, err error) {
+func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]providerTypes.ProxyProvider, skippedProxies map[string]bool, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]providerTypes.ProxyProvider)
+	skippedProxies = make(map[string]bool)
 	proxyList := []string{}
 	proxiesConfig := cfg.Proxy
 	groupsConfig := cfg.ProxyGroup
@@ -381,43 +405,71 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	proxies["REJECT"] = adapter.NewProxy(outbound.NewReject())
 	proxyList = append(proxyList, "DIRECT", "REJECT")
 
-	// parse proxy
+	// parse proxy (skip unsupported nodes so a single incompatible proxy does not abort the subscription)
+	var firstSkipErr error
+	parsedProxyCount := 0
 	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping)
-		if err != nil {
-			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
+		proxy, parseErr := adapter.ParseProxy(mapping)
+		if parseErr != nil {
+			proxyName, _ := mapping["name"].(string)
+			log.Warnln("Skip unsupported proxy[%d] (%s): %s", idx, proxyName, parseErr.Error())
+			if firstSkipErr == nil {
+				if proxyName != "" {
+					firstSkipErr = fmt.Errorf("proxy %d (%s): %w", idx, proxyName, parseErr)
+				} else {
+					firstSkipErr = fmt.Errorf("proxy %d: %w", idx, parseErr)
+				}
+			}
+			if proxyName != "" {
+				skippedProxies[proxyName] = true
+			}
+			continue
 		}
 
 		if _, exist := proxies[proxy.Name()]; exist {
-			return nil, nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+			log.Warnln("Skip duplicate proxy[%d]: %s", idx, proxy.Name())
+			continue
 		}
 		proxies[proxy.Name()] = proxy
 		proxyList = append(proxyList, proxy.Name())
+		parsedProxyCount++
+	}
+
+	if len(proxiesConfig) > 0 && parsedProxyCount == 0 && len(providersConfig) == 0 {
+		if firstSkipErr != nil {
+			return nil, nil, skippedProxies, fmt.Errorf("no supported proxies available: %w", firstSkipErr)
+		}
+		return nil, nil, skippedProxies, errors.New("no supported proxies available")
+	}
+
+	// Remove skipped proxy references from proxy-groups (falling back to DIRECT if a group becomes empty)
+	if len(skippedProxies) > 0 {
+		groupsConfig = filterSkippedGroupProxies(groupsConfig, proxies, skippedProxies)
 	}
 
 	// keep the original order of ProxyGroups in config file
 	for idx, mapping := range groupsConfig {
 		groupName, existName := mapping["name"].(string)
 		if !existName {
-			return nil, nil, fmt.Errorf("proxy group %d: missing name", idx)
+			return nil, nil, skippedProxies, fmt.Errorf("proxy group %d: missing name", idx)
 		}
 		proxyList = append(proxyList, groupName)
 	}
 
 	// check if any loop exists and sort the ProxyGroups
 	if err := proxyGroupsDagSort(groupsConfig); err != nil {
-		return nil, nil, err
+		return nil, nil, skippedProxies, err
 	}
 
 	// parse and initial providers
 	for name, mapping := range providersConfig {
 		if name == provider.ReservedName {
-			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
+			return nil, nil, skippedProxies, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
 		pd, err := provider.ParseProxyProvider(name, mapping)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
+			return nil, nil, skippedProxies, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}
 
 		providersMap[name] = pd
@@ -426,7 +478,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	for _, provider := range providersMap {
 		log.Infoln("Start initial provider %s", provider.Name())
 		if err := provider.Initial(); err != nil {
-			return nil, nil, fmt.Errorf("initial proxy provider %s error: %w", provider.Name(), err)
+			return nil, nil, skippedProxies, fmt.Errorf("initial proxy provider %s error: %w", provider.Name(), err)
 		}
 	}
 
@@ -434,12 +486,12 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	for idx, mapping := range groupsConfig {
 		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap)
 		if err != nil {
-			return nil, nil, fmt.Errorf("proxy group[%d]: %w", idx, err)
+			return nil, nil, skippedProxies, fmt.Errorf("proxy group[%d]: %w", idx, err)
 		}
 
 		groupName := group.Name()
 		if _, exist := proxies[groupName]; exist {
-			return nil, nil, fmt.Errorf("proxy group %s: the duplicate name", groupName)
+			return nil, nil, skippedProxies, fmt.Errorf("proxy group %s: the duplicate name", groupName)
 		}
 
 		proxies[groupName] = adapter.NewProxy(group)
@@ -453,7 +505,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 		log.Infoln("Start initial compatible provider %s", pd.Name())
 		if err := pd.Initial(); err != nil {
-			return nil, nil, err
+			return nil, nil, skippedProxies, err
 		}
 	}
 
@@ -472,10 +524,70 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		[]providerTypes.ProxyProvider{pd},
 	)
 	proxies["GLOBAL"] = adapter.NewProxy(global)
-	return proxies, providersMap, nil
+	return proxies, providersMap, skippedProxies, nil
 }
 
-func parseRules(cfg *RawConfig, proxies map[string]C.Proxy) ([]C.Rule, error) {
+func filterSkippedGroupProxies(groupsConfig []map[string]any, validProxies map[string]C.Proxy, skippedProxies map[string]bool) []map[string]any {
+	cleaned := make([]map[string]any, len(groupsConfig))
+	for i, orig := range groupsConfig {
+		cp := make(map[string]any, len(orig))
+		for k, v := range orig {
+			cp[k] = v
+		}
+		rawProxies, hasProxies := cp["proxies"]
+		if !hasProxies {
+			cleaned[i] = cp
+			continue
+		}
+
+		var names []string
+		switch list := rawProxies.(type) {
+		case []any:
+			for _, item := range list {
+				if s, ok := item.(string); ok {
+					names = append(names, s)
+				}
+			}
+		case []string:
+			names = append(names, list...)
+		default:
+			cleaned[i] = cp
+			continue
+		}
+
+		filtered := make([]string, 0, len(names))
+		removedAny := false
+		for _, name := range names {
+			if skippedProxies[name] {
+				if _, stillValid := validProxies[name]; !stillValid {
+					removedAny = true
+					continue
+				}
+			}
+			filtered = append(filtered, name)
+		}
+
+		if removedAny {
+			hasUse := false
+			switch u := cp["use"].(type) {
+			case []any:
+				hasUse = len(u) > 0
+			case []string:
+				hasUse = len(u) > 0
+			}
+			if len(filtered) == 0 && !hasUse {
+				groupName, _ := cp["name"].(string)
+				log.Warnln("ProxyGroup %s had no supported proxies left after skipping unsupported nodes, falling back to DIRECT", groupName)
+				filtered = append(filtered, "DIRECT")
+			}
+			cp["proxies"] = filtered
+		}
+		cleaned[i] = cp
+	}
+	return cleaned
+}
+
+func parseRules(cfg *RawConfig, proxies map[string]C.Proxy, skippedProxies map[string]bool) ([]C.Rule, error) {
 	rules := []C.Rule{}
 	rulesConfig := cfg.Rule
 
@@ -503,6 +615,10 @@ func parseRules(cfg *RawConfig, proxies map[string]C.Proxy) ([]C.Rule, error) {
 		}
 
 		if _, ok := proxies[target]; !ok {
+			if skippedProxies[target] {
+				log.Warnln("Skip rule[%d] [%s]: target proxy [%s] was skipped", idx, line, target)
+				continue
+			}
 			return nil, fmt.Errorf("rules[%d] [%s] error: proxy [%s] not found", idx, line, target)
 		}
 

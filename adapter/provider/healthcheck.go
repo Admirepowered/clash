@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/Dreamacro/clash/common/batch"
@@ -27,6 +28,7 @@ type HealthCheck struct {
 	lazy      bool
 	lastTouch *atomic.Int64
 	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func (hc *HealthCheck) process() {
@@ -85,7 +87,9 @@ func (hc *HealthCheck) check(proxies []C.Proxy) {
 }
 
 func (hc *HealthCheck) close() {
-	hc.done <- struct{}{}
+	hc.closeOnce.Do(func() {
+		close(hc.done)
+	})
 }
 
 func NewHealthCheck(proxies []C.Proxy, url string, interval uint, lazy bool) *HealthCheck {
