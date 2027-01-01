@@ -87,18 +87,25 @@ func StreamUTLSConn(ctx context.Context, conn net.Conn, cfg *Config) (net.Conn, 
 
 	// ApplyPreset only takes effect with utls.HelloCustom; otherwise BuildHandshakeState
 	// overwrites the custom spec with applyPresetByID(helloID) and ignores NextProtos.
+	// Also sanitize randomized specs so SupportedCurves never advertises a PQ hybrid curve
+	// absent from KeyShares (which triggers an unsupported HRR curve error in utls v1.8.2).
 	var uConn *utls.UConn
-	if len(cfg.NextProtos) > 0 {
-		if helloID == utls.HelloRandomized {
-			uConn = utls.UClient(conn, uCfg, utls.HelloRandomizedALPN)
-		} else if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
-			setSpecALPN(&spec, cfg.NextProtos)
+	targetID := helloID
+	if helloID == utls.HelloRandomized && len(cfg.NextProtos) > 0 {
+		targetID = utls.HelloRandomizedALPN
+	}
+	if len(cfg.NextProtos) > 0 || helloID == utls.HelloRandomized {
+		if spec, err := utls.UTLSIdToSpec(targetID); err == nil {
+			sanitizeSpecCurves(&spec)
+			if len(cfg.NextProtos) > 0 {
+				setSpecALPN(&spec, cfg.NextProtos)
+			}
 			uConn = utls.UClient(conn, uCfg, utls.HelloCustom)
 			if err := uConn.ApplyPreset(&spec); err != nil {
 				return nil, fmt.Errorf("utls apply preset: %w", err)
 			}
 		} else {
-			uConn = utls.UClient(conn, uCfg, helloID)
+			uConn = utls.UClient(conn, uCfg, targetID)
 		}
 	} else {
 		uConn = utls.UClient(conn, uCfg, helloID)
@@ -108,4 +115,32 @@ func StreamUTLSConn(ctx context.Context, conn net.Conn, cfg *Config) (net.Conn, 
 		return nil, err
 	}
 	return uConn, nil
+}
+
+// sanitizeSpecCurves removes post-quantum hybrid groups from SupportedCurves if they
+// are not also offered in KeyShares, preventing TLS 1.3 HelloRetryRequest failures
+// in utls when a server selects a PQ group that was not pre-shared.
+func sanitizeSpecCurves(spec *utls.ClientHelloSpec) {
+	keyShareGroups := make(map[utls.CurveID]bool)
+	for _, ext := range spec.Extensions {
+		if ks, ok := ext.(*utls.KeyShareExtension); ok {
+			for _, share := range ks.KeyShares {
+				keyShareGroups[share.Group] = true
+			}
+		}
+	}
+	for _, ext := range spec.Extensions {
+		sc, ok := ext.(*utls.SupportedCurvesExtension)
+		if !ok {
+			continue
+		}
+		filtered := sc.Curves[:0]
+		for _, c := range sc.Curves {
+			if (c == utls.X25519MLKEM768 || c == utls.X25519Kyber768Draft00) && !keyShareGroups[c] {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+		sc.Curves = filtered
+	}
 }

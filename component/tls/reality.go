@@ -75,11 +75,17 @@ func StreamRealityConn(ctx context.Context, conn net.Conn, cfg *Config) (*Realit
 	// ApplyPreset requires utls.HelloCustom so BuildHandshakeState does not overwrite
 	// our stripped MLKEM key shares or ALPN overrides.
 	var uConn *utls.UConn
-	needsCustomSpec := (!cfg.Reality.SupportX25519MLKEM768 || len(cfg.NextProtos) > 0) && helloID != utls.HelloRandomized
+	targetID := helloID
+	if helloID == utls.HelloRandomized && len(cfg.NextProtos) > 0 {
+		targetID = utls.HelloRandomizedALPN
+	}
+	needsCustomSpec := !cfg.Reality.SupportX25519MLKEM768 || len(cfg.NextProtos) > 0 || helloID == utls.HelloRandomized
 	if needsCustomSpec {
-		if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
+		if spec, err := utls.UTLSIdToSpec(targetID); err == nil {
 			if !cfg.Reality.SupportX25519MLKEM768 {
 				stripMLKEM(&spec)
+			} else {
+				sanitizeSpecCurves(&spec)
 			}
 			if len(cfg.NextProtos) > 0 {
 				setSpecALPN(&spec, cfg.NextProtos)
@@ -91,11 +97,7 @@ func StreamRealityConn(ctx context.Context, conn net.Conn, cfg *Config) (*Realit
 		}
 	}
 	if uConn == nil {
-		if helloID == utls.HelloRandomized && len(cfg.NextProtos) > 0 {
-			uConn = utls.UClient(conn, uCfg, utls.HelloRandomizedALPN)
-		} else {
-			uConn = utls.UClient(conn, uCfg, helloID)
-		}
+		uConn = utls.UClient(conn, uCfg, targetID)
 	}
 
 	if err := uConn.BuildHandshakeState(); err != nil {

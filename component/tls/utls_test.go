@@ -56,55 +56,62 @@ func TestStreamUTLSConnRespectsNextProtos(t *testing.T) {
 
 	for _, fp := range []string{"ios", "chrome", "safari", "firefox", "edge", "randomized"} {
 		t.Run(fp, func(t *testing.T) {
-			srvErr := make(chan error, 1)
-			srvProto := make(chan string, 1)
-			go func() {
-				serverRaw, err := ln.Accept()
-				if err != nil {
+			runs := 1
+			if fp == "randomized" {
+				runs = 25
+			}
+			for range runs {
+				srvErr := make(chan error, 1)
+				srvProto := make(chan string, 1)
+				go func() {
+					serverRaw, err := ln.Accept()
+					if err != nil {
+						srvErr <- err
+						return
+					}
+					defer serverRaw.Close()
+					sc := stdtls.Server(serverRaw, srvCfg)
+					err = sc.Handshake()
+					if err == nil {
+						srvProto <- sc.ConnectionState().NegotiatedProtocol
+					}
 					srvErr <- err
-					return
+				}()
+
+				clientRaw, err := net.Dial("tcp", ln.Addr().String())
+				if err != nil {
+					t.Fatal(err)
 				}
-				defer serverRaw.Close()
-				sc := stdtls.Server(serverRaw, srvCfg)
-				err = sc.Handshake()
-				if err == nil {
-					srvProto <- sc.ConnectionState().NegotiatedProtocol
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				cc, err := StreamUTLSConn(ctx, clientRaw, &Config{
+					ServerName:        "localhost",
+					SkipCertVerify:    true,
+					NextProtos:        []string{"http/1.1"},
+					ClientFingerprint: fp,
+				})
+				cancel()
+				if err != nil {
+					_ = clientRaw.Close()
+					t.Fatalf("StreamUTLSConn(%s) failed: %v", fp, err)
 				}
-				srvErr <- err
-			}()
+				_ = cc.Close()
+				_ = clientRaw.Close()
 
-			clientRaw, err := net.Dial("tcp", ln.Addr().String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer clientRaw.Close()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			cc, err := StreamUTLSConn(ctx, clientRaw, &Config{
-				ServerName:        "localhost",
-				SkipCertVerify:    true,
-				NextProtos:        []string{"http/1.1"},
-				ClientFingerprint: fp,
-			})
-			if err != nil {
-				t.Fatalf("StreamUTLSConn(%s) failed: %v", fp, err)
-			}
-			defer cc.Close()
-
-			if err := <-srvErr; err != nil {
-				t.Fatalf("server handshake failed: %v", err)
-			}
-			gotSrv := <-srvProto
-			if gotSrv != "http/1.1" {
-				t.Fatalf("fingerprint %s negotiated %q on server, want %q", fp, gotSrv, "http/1.1")
-			}
-			uConn, ok := cc.(*utls.UConn)
-			if !ok {
-				t.Fatalf("expected *utls.UConn")
-			}
-			if got := uConn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
-				t.Fatalf("fingerprint %s negotiated %q on client, want %q", fp, got, "http/1.1")
+				if err := <-srvErr; err != nil {
+					t.Fatalf("server handshake failed: %v", err)
+				}
+				gotSrv := <-srvProto
+				if gotSrv != "http/1.1" {
+					t.Fatalf("fingerprint %s negotiated %q on server, want %q", fp, gotSrv, "http/1.1")
+				}
+				uConn, ok := cc.(*utls.UConn)
+				if !ok {
+					t.Fatalf("expected *utls.UConn")
+				}
+				if got := uConn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
+					t.Fatalf("fingerprint %s negotiated %q on client, want %q", fp, got, "http/1.1")
+				}
 			}
 		})
 	}
