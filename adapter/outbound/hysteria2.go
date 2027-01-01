@@ -198,16 +198,21 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	return newPacketConn(&hy2PacketConn{HyUDPConn: uc}, h), nil
 }
 
-// Close implements io.Closer for clean config reload without goroutine/socket leaks.
+// Close implements io.Closer for clean config reload without blocking on in-flight QUIC handshakes.
 func (h *Hysteria2) Close() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return nil
 	}
 	h.closed = true
-	if h.client != nil {
-		return h.client.Close()
+	cli := h.client
+	h.client = nil
+	h.mu.Unlock()
+	if cli != nil {
+		go func() {
+			_ = cli.Close()
+		}()
 	}
 	return nil
 }

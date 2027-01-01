@@ -77,6 +77,7 @@ func (b *Base) DialOptions(opts ...dialer.Option) []dialer.Option {
 type BasicOption struct {
 	Interface   string `proxy:"interface-name,omitempty" group:"interface-name,omitempty"`
 	RoutingMark int    `proxy:"routing-mark,omitempty" group:"routing-mark,omitempty"`
+	DialerProxy string `proxy:"dialer-proxy,omitempty"`
 }
 
 type BaseOption struct {

@@ -40,6 +40,16 @@ type GroupCommonOption struct {
 }
 
 func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]types.ProxyProvider) (C.ProxyAdapter, error) {
+	return parseProxyGroup(config, proxyMap, providersMap, false)
+}
+
+// ParseProxyGroupNoHealthCheck parses and validates a proxy group without starting
+// background healthcheck goroutines (used by config.Validate).
+func ParseProxyGroupNoHealthCheck(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]types.ProxyProvider) (C.ProxyAdapter, error) {
+	return parseProxyGroup(config, proxyMap, providersMap, true)
+}
+
+func parseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]types.ProxyProvider, disableHealthCheck bool) (C.ProxyAdapter, error) {
 	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
 
 	groupOption := &GroupCommonOption{
@@ -83,7 +93,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		}
 
 		// select don't need health check
-		if groupOption.Type == "select" || groupOption.Type == "relay" {
+		if groupOption.Type == "select" || groupOption.Type == "relay" || disableHealthCheck {
 			hc := provider.NewHealthCheck(ps, "", 0, true)
 			pd, err := provider.NewCompatibleProvider(groupName, ps, hc)
 			if err != nil {

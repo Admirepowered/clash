@@ -244,6 +244,31 @@ func (v *Vless) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 	return v.client.StreamConn(c, rawConn, parseVlessAddr(metadata, false))
 }
 
+// StreamPacketConn establishes a VLESS UDP tunnel over an existing stream connection (for dialer-proxy).
+func (v *Vless) StreamPacketConn(c net.Conn, metadata *C.Metadata) (net.PacketConn, error) {
+	if !metadata.Resolved() {
+		ip, err := resolver.ResolveIP(metadata.Host)
+		if err != nil {
+			return nil, errors.New("can't resolve ip")
+		}
+		metadata.DstIP = ip
+	}
+	useXUDP := strings.EqualFold(v.option.PacketEncoding, "xudp")
+	dst := parseVlessAddr(metadata, useXUDP)
+	c, rawConn, err := v.streamTransport(c)
+	if err != nil {
+		return nil, err
+	}
+	c, err = v.client.StreamConn(c, rawConn, dst)
+	if err != nil {
+		return nil, fmt.Errorf("new vless client error: %w", err)
+	}
+	if useXUDP {
+		return vless.NewXUDPPacketConn(c), nil
+	}
+	return vless.NewPacketConn(c, metadata.UDPAddr()), nil
+}
+
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (_ C.Conn, err error) {
 	if v.xhttpClient != nil && len(opts) == 0 {

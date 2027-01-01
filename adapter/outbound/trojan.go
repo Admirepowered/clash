@@ -90,6 +90,23 @@ func (t *Trojan) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) 
 	return c, err
 }
 
+// StreamPacketConn establishes a Trojan UDP tunnel over an existing stream connection (for dialer-proxy).
+func (t *Trojan) StreamPacketConn(c net.Conn, metadata *C.Metadata) (net.PacketConn, error) {
+	var err error
+	if t.transport != nil {
+		c, err = gun.StreamGunWithConnTLS(c, t.gunTLSConfig, t.gunConfig)
+	} else {
+		c, err = t.plainStream(c)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s connect error: %w", t.addr, err)
+	}
+	if err = t.instance.WriteHeader(c, trojan.CommandUDP, serializesSocksAddr(metadata)); err != nil {
+		return nil, err
+	}
+	return t.instance.PacketConn(c), nil
+}
+
 // DialContext implements C.ProxyAdapter
 func (t *Trojan) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (_ C.Conn, err error) {
 	// gun transport

@@ -11,6 +11,7 @@ import (
 	"github.com/Dreamacro/clash/adapter/outboundgroup"
 	"github.com/Dreamacro/clash/component/profile/cachefile"
 	C "github.com/Dreamacro/clash/constant"
+	"github.com/Dreamacro/clash/log"
 	"github.com/Dreamacro/clash/tunnel"
 
 	"github.com/go-chi/chi/v5"
@@ -117,8 +118,13 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil || delay == 0 {
+		msg := "An error occurred in the delay test"
+		if err != nil {
+			log.Warnln("[DelayTest] %s failed: %s", proxy.Name(), err.Error())
+			msg = fmt.Sprintf("An error occurred in the delay test: %s", err.Error())
+		}
 		render.Status(r, http.StatusServiceUnavailable)
-		render.JSON(w, r, newError("An error occurred in the delay test"))
+		render.JSON(w, r, newError(msg))
 		return
 	}
 

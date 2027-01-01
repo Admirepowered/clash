@@ -233,14 +233,33 @@ func (c *Config) Close() {
 		}
 	}
 	for _, p := range c.Proxies {
+		var closer io.Closer
 		if ap, ok := p.(*adapter.Proxy); ok {
-			if closer, ok := ap.ProxyAdapter.(io.Closer); ok {
-				_ = closer.Close()
-			}
-		} else if closer, ok := p.(io.Closer); ok {
-			_ = closer.Close()
+			closer, _ = ap.ProxyAdapter.(io.Closer)
+		} else {
+			closer, _ = p.(io.Closer)
+		}
+		if closer != nil {
+			go func(cl io.Closer) {
+				_ = cl.Close()
+			}(closer)
 		}
 	}
+}
+
+// Validate checks config syntax, proxies, proxy-groups, rules, hosts, DNS, and tunnels
+// without starting background healthcheck probes, remote provider downloads, or cache.db locks.
+func Validate(buf []byte) error {
+	rawCfg, err := UnmarshalRawConfig(buf)
+	if err != nil {
+		return err
+	}
+	cfg, err := parseRawConfig(rawCfg, true)
+	if err != nil {
+		return err
+	}
+	cfg.Close()
+	return nil
 }
 
 // Parse config
@@ -302,6 +321,10 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+	return parseRawConfig(rawCfg, false)
+}
+
+func parseRawConfig(rawCfg *RawConfig, validateOnly bool) (*Config, error) {
 	config := &Config{}
 
 	config.Experimental = &rawCfg.Experimental
@@ -319,7 +342,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		config.Tun.DNSListen = rawCfg.DNS.Listen
 	}
 
-	proxies, providers, skippedProxies, err := parseProxies(rawCfg)
+	proxies, providers, skippedProxies, err := parseProxies(rawCfg, validateOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +361,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.Hosts = hosts
 
-	dnsCfg, err := parseDNS(rawCfg, hosts)
+	dnsCfg, err := parseDNS(rawCfg, hosts, validateOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +415,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	}, nil
 }
 
-func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]providerTypes.ProxyProvider, skippedProxies map[string]bool, err error) {
+func parseProxies(cfg *RawConfig, validateOnly bool) (proxies map[string]C.Proxy, providersMap map[string]providerTypes.ProxyProvider, skippedProxies map[string]bool, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]providerTypes.ProxyProvider)
 	skippedProxies = make(map[string]bool)
@@ -475,16 +498,24 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		providersMap[name] = pd
 	}
 
-	for _, provider := range providersMap {
-		log.Infoln("Start initial provider %s", provider.Name())
-		if err := provider.Initial(); err != nil {
-			return nil, nil, skippedProxies, fmt.Errorf("initial proxy provider %s error: %w", provider.Name(), err)
+	if !validateOnly {
+		for _, provider := range providersMap {
+			log.Infoln("Start initial provider %s", provider.Name())
+			if err := provider.Initial(); err != nil {
+				return nil, nil, skippedProxies, fmt.Errorf("initial proxy provider %s error: %w", provider.Name(), err)
+			}
 		}
 	}
 
 	// parse proxy group
 	for idx, mapping := range groupsConfig {
-		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap)
+		var group C.ProxyAdapter
+		var err error
+		if validateOnly {
+			group, err = outboundgroup.ParseProxyGroupNoHealthCheck(mapping, proxies, providersMap)
+		} else {
+			group, err = outboundgroup.ParseProxyGroup(mapping, proxies, providersMap)
+		}
 		if err != nil {
 			return nil, nil, skippedProxies, fmt.Errorf("proxy group[%d]: %w", idx, err)
 		}
@@ -498,14 +529,16 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	}
 
 	// initial compatible provider
-	for _, pd := range providersMap {
-		if pd.VehicleType() != providerTypes.Compatible {
-			continue
-		}
+	if !validateOnly {
+		for _, pd := range providersMap {
+			if pd.VehicleType() != providerTypes.Compatible {
+				continue
+			}
 
-		log.Infoln("Start initial compatible provider %s", pd.Name())
-		if err := pd.Initial(); err != nil {
-			return nil, nil, skippedProxies, err
+			log.Infoln("Start initial compatible provider %s", pd.Name())
+			if err := pd.Initial(); err != nil {
+				return nil, nil, skippedProxies, err
+			}
 		}
 	}
 
@@ -524,6 +557,27 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		[]providerTypes.ProxyProvider{pd},
 	)
 	proxies["GLOBAL"] = adapter.NewProxy(global)
+
+	// Wire dialer-proxy lookup after all proxies and proxy-groups are populated so
+	// dialer-proxy can reference either a single node or any proxy-group.
+	proxyLookup := func(name string) C.Proxy {
+		return proxies[name]
+	}
+	for _, p := range proxies {
+		ap, ok := p.(*adapter.Proxy)
+		if !ok {
+			continue
+		}
+		dp, ok := ap.ProxyAdapter.(*adapter.DialerProxyAdapter)
+		if !ok {
+			continue
+		}
+		dp.SetProxyLookup(proxyLookup)
+		if _, exists := proxies[dp.DialerProxyName()]; !exists {
+			log.Warnln("Proxy %s references missing dialer-proxy %q", dp.Name(), dp.DialerProxyName())
+		}
+	}
+
 	return proxies, providersMap, skippedProxies, nil
 }
 
@@ -784,7 +838,7 @@ func parseFallbackIPCIDR(ips []string) ([]*net.IPNet, error) {
 	return ipNets, nil
 }
 
-func parseDNS(rawCfg *RawConfig, hosts *trie.DomainTrie) (*DNS, error) {
+func parseDNS(rawCfg *RawConfig, hosts *trie.DomainTrie, validateOnly bool) (*DNS, error) {
 	cfg := rawCfg.DNS
 	if cfg.Enable && len(cfg.NameServer) == 0 {
 		return nil, fmt.Errorf("if DNS configuration is turned on, NameServer cannot be empty")
@@ -845,7 +899,7 @@ func parseDNS(rawCfg *RawConfig, hosts *trie.DomainTrie) (*DNS, error) {
 			IPNet:       ipnet,
 			Size:        1000,
 			Host:        host,
-			Persistence: rawCfg.Profile.StoreFakeIP,
+			Persistence: rawCfg.Profile.StoreFakeIP && !validateOnly,
 		})
 		if err != nil {
 			return nil, err

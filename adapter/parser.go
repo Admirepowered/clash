@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Dreamacro/clash/adapter/outbound"
 	"github.com/Dreamacro/clash/common/structure"
@@ -141,6 +142,12 @@ func ParseProxy(mapping map[string]any) (C.Proxy, error) {
 
 	if err != nil {
 		return nil, err
+	}
+
+	if dialerProxy, ok := mapping["dialer-proxy"].(string); ok {
+		if dialerProxy = strings.TrimSpace(dialerProxy); dialerProxy != "" {
+			proxy = NewDialerProxy(proxy, dialerProxy)
+		}
 	}
 
 	return NewProxy(proxy), nil

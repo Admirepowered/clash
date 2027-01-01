@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 
 	"github.com/Dreamacro/clash/adapter/outbound"
 	"github.com/Dreamacro/clash/common/singledo"
@@ -37,29 +38,34 @@ func (r *Relay) DialContext(ctx context.Context, metadata *C.Metadata, opts ...d
 	first := proxies[0]
 	last := proxies[len(proxies)-1]
 
-	c, err := dialer.DialContext(ctx, "tcp", first.Addr(), r.Base.DialOptions(opts...)...)
+	currentMeta, err := addrToMetadata(proxies[1].Addr())
+	if err != nil {
+		return nil, err
+	}
+
+	var c net.Conn
+	c, err = first.DialContext(ctx, currentMeta, r.Base.DialOptions(opts...)...)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", first.Addr(), err)
 	}
-	tcpKeepAlive(c)
 
-	var currentMeta *C.Metadata
-	for _, proxy := range proxies[1:] {
-		currentMeta, err = addrToMetadata(proxy.Addr())
+	for i := 1; i < len(proxies)-1; i++ {
+		nextMeta, err := addrToMetadata(proxies[i+1].Addr())
 		if err != nil {
+			_ = c.Close()
 			return nil, err
 		}
 
-		c, err = first.StreamConn(c, currentMeta)
+		c, err = proxies[i].StreamConn(c, nextMeta)
 		if err != nil {
-			return nil, fmt.Errorf("%s connect error: %w", first.Addr(), err)
+			_ = c.Close()
+			return nil, fmt.Errorf("%s connect error: %w", proxies[i].Addr(), err)
 		}
-
-		first = proxy
 	}
 
 	c, err = last.StreamConn(c, metadata)
 	if err != nil {
+		_ = c.Close()
 		return nil, fmt.Errorf("%s connect error: %w", last.Addr(), err)
 	}
 
