@@ -67,10 +67,11 @@ func StreamUTLSConn(ctx context.Context, conn net.Conn, cfg *Config) (net.Conn, 
 	}
 
 	uCfg := &utls.Config{
-		ServerName:         cfg.ServerName,
-		InsecureSkipVerify: cfg.SkipCertVerify,
-		NextProtos:         cfg.NextProtos,
-		MinVersion:         cfg.MinVersion,
+		ServerName:                         cfg.ServerName,
+		InsecureSkipVerify:                 cfg.SkipCertVerify,
+		NextProtos:                         cfg.NextProtos,
+		MinVersion:                         cfg.MinVersion,
+		PreferSkipResumptionOnNilExtension: true,
 	}
 	if uCfg.MinVersion == 0 {
 		uCfg.MinVersion = tls.VersionTLS12
@@ -84,19 +85,23 @@ func StreamUTLSConn(ctx context.Context, conn net.Conn, cfg *Config) (net.Conn, 
 		uCfg.VerifyPeerCertificate = verifyFn
 	}
 
-	uConn := utls.UClient(conn, uCfg, helloID)
-
-	// Apply ALPN overrides to the preset spec if NextProtos is explicitly configured.
-	if len(cfg.NextProtos) > 0 && helloID != utls.HelloRandomized {
-		if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
-			for _, ext := range spec.Extensions {
-				if alpnExt, ok := ext.(*utls.ALPNExtension); ok {
-					alpnExt.AlpnProtocols = cfg.NextProtos
-					break
-				}
+	// ApplyPreset only takes effect with utls.HelloCustom; otherwise BuildHandshakeState
+	// overwrites the custom spec with applyPresetByID(helloID) and ignores NextProtos.
+	var uConn *utls.UConn
+	if len(cfg.NextProtos) > 0 {
+		if helloID == utls.HelloRandomized {
+			uConn = utls.UClient(conn, uCfg, utls.HelloRandomizedALPN)
+		} else if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
+			setSpecALPN(&spec, cfg.NextProtos)
+			uConn = utls.UClient(conn, uCfg, utls.HelloCustom)
+			if err := uConn.ApplyPreset(&spec); err != nil {
+				return nil, fmt.Errorf("utls apply preset: %w", err)
 			}
-			_ = uConn.ApplyPreset(&spec)
+		} else {
+			uConn = utls.UClient(conn, uCfg, helloID)
 		}
+	} else {
+		uConn = utls.UClient(conn, uCfg, helloID)
 	}
 
 	if err := uConn.HandshakeContext(ctx); err != nil {

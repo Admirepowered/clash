@@ -45,10 +45,11 @@ func StreamRealityConn(ctx context.Context, conn net.Conn, cfg *Config) (*Realit
 	var verified bool
 
 	uCfg := &utls.Config{
-		ServerName:             cfg.ServerName,
-		InsecureSkipVerify:     true,
-		SessionTicketsDisabled: true,
-		NextProtos:             cfg.NextProtos,
+		ServerName:                         cfg.ServerName,
+		InsecureSkipVerify:                 true,
+		SessionTicketsDisabled:             true,
+		NextProtos:                         cfg.NextProtos,
+		PreferSkipResumptionOnNilExtension: true,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 || len(authKey) == 0 {
 				return errors.New("reality: missing certificate or auth key")
@@ -71,23 +72,29 @@ func StreamRealityConn(ctx context.Context, conn net.Conn, cfg *Config) (*Realit
 		},
 	}
 
-	uConn := utls.UClient(conn, uCfg, helloID)
-
-	// If MLKEM768 is not enabled, strip post-quantum key shares so older REALITY servers accept ClientHello.
-	if !cfg.Reality.SupportX25519MLKEM768 && helloID != utls.HelloRandomized {
+	// ApplyPreset requires utls.HelloCustom so BuildHandshakeState does not overwrite
+	// our stripped MLKEM key shares or ALPN overrides.
+	var uConn *utls.UConn
+	needsCustomSpec := (!cfg.Reality.SupportX25519MLKEM768 || len(cfg.NextProtos) > 0) && helloID != utls.HelloRandomized
+	if needsCustomSpec {
 		if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
-			stripMLKEM(&spec)
+			if !cfg.Reality.SupportX25519MLKEM768 {
+				stripMLKEM(&spec)
+			}
 			if len(cfg.NextProtos) > 0 {
 				setSpecALPN(&spec, cfg.NextProtos)
 			}
+			uConn = utls.UClient(conn, uCfg, utls.HelloCustom)
 			if err := uConn.ApplyPreset(&spec); err != nil {
 				return nil, fmt.Errorf("reality: apply preset: %w", err)
 			}
 		}
-	} else if len(cfg.NextProtos) > 0 && helloID != utls.HelloRandomized {
-		if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
-			setSpecALPN(&spec, cfg.NextProtos)
-			_ = uConn.ApplyPreset(&spec)
+	}
+	if uConn == nil {
+		if helloID == utls.HelloRandomized && len(cfg.NextProtos) > 0 {
+			uConn = utls.UClient(conn, uCfg, utls.HelloRandomizedALPN)
+		} else {
+			uConn = utls.UClient(conn, uCfg, helloID)
 		}
 	}
 
@@ -210,10 +217,12 @@ func stripMLKEM(spec *utls.ClientHelloSpec) {
 }
 
 func setSpecALPN(spec *utls.ClientHelloSpec, alpn []string) {
+	cloned := append([]string(nil), alpn...)
 	for _, ext := range spec.Extensions {
 		if alpnExt, ok := ext.(*utls.ALPNExtension); ok {
-			alpnExt.AlpnProtocols = alpn
+			alpnExt.AlpnProtocols = cloned
 			return
 		}
 	}
+	spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{AlpnProtocols: cloned})
 }
