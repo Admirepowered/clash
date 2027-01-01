@@ -20,12 +20,20 @@ import (
 
 type AnyTLS struct {
 	*Base
-	option *AnyTLSOption
-	tlsCfg *ctls.Config
+	option          *AnyTLSOption
+	tlsCfg          *ctls.Config
+	transportDialer TransportDialer
 
 	mu     sync.Mutex
 	client *anytls.Client
 	closed bool
+}
+
+// SetTransportDialer implements TransportDialerSetter for dialer-proxy chaining.
+func (a *AnyTLS) SetTransportDialer(d TransportDialer) {
+	a.mu.Lock()
+	a.transportDialer = d
+	a.mu.Unlock()
 }
 
 type AnyTLSOption struct {
@@ -110,7 +118,18 @@ func (a *AnyTLS) getClient() (*anytls.Client, error) {
 		IdleSessionTimeout:       idleTimeout,
 		MinIdleSession:           a.option.MinIdleSession,
 		DialOut: func(ctx context.Context) (net.Conn, error) {
-			c, err := dialer.DialContext(ctx, "tcp", a.addr, a.Base.DialOptions()...)
+			a.mu.Lock()
+			td := a.transportDialer
+			a.mu.Unlock()
+			var (
+				c   net.Conn
+				err error
+			)
+			if td != nil {
+				c, err = td.DialContext(ctx, "tcp", a.addr)
+			} else {
+				c, err = dialer.DialContext(ctx, "tcp", a.addr, a.Base.DialOptions()...)
+			}
 			if err != nil {
 				return nil, err
 			}

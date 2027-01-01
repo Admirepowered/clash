@@ -299,6 +299,11 @@ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	return newPacketConn(pc, w), nil
 }
 
+// StreamConn implements C.ProxyAdapter
+func (w *WireGuard) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
+	return c, errors.New("wireguard does not support dialer-proxy chaining")
+}
+
 // Close implements io.Closer
 func (w *WireGuard) Close() error {
 	w.mu.Lock()

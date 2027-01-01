@@ -32,11 +32,26 @@ const (
 
 type Hysteria2 struct {
 	*Base
-	option *Hysteria2Option
-	ports  []uint16
-	client hy2client.Client
-	mu     sync.Mutex
-	closed bool
+	option          *Hysteria2Option
+	ports           []uint16
+	client          hy2client.Client
+	transportDialer TransportDialer
+	mu              sync.Mutex
+	closed          bool
+}
+
+// SetTransportDialer implements TransportDialerSetter for dialer-proxy chaining.
+func (h *Hysteria2) SetTransportDialer(d TransportDialer) {
+	h.mu.Lock()
+	h.transportDialer = d
+	h.mu.Unlock()
+}
+
+func (h *Hysteria2) getTransportDialer() TransportDialer {
+	h.mu.Lock()
+	d := h.transportDialer
+	h.mu.Unlock()
+	return d
 }
 
 type Hysteria2Option struct {
@@ -108,15 +123,23 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 }
 
 func (h *Hysteria2) buildClientConfig() (*hy2client.Config, error) {
-	ip, err := resolver.ResolveIP(h.option.Server)
-	if err != nil {
-		return nil, fmt.Errorf("hysteria2 resolve %s: %w", h.option.Server, err)
-	}
+	td := h.getTransportDialer()
 	port := h.ports[0]
 	if len(h.ports) > 1 {
 		port = h.ports[mrand.IntN(len(h.ports))]
 	}
-	serverAddr := &net.UDPAddr{IP: ip, Port: int(port)}
+
+	var serverAddr net.Addr
+	if ip := net.ParseIP(h.option.Server); ip != nil {
+		serverAddr = &net.UDPAddr{IP: ip, Port: int(port)}
+	} else if td != nil {
+		// Delegate hostname resolution to the upstream dialer-proxy to avoid local DNS stalls or leaks.
+		serverAddr = &domainUDPAddr{host: h.option.Server, port: int(port)}
+	} else if ip, err := resolver.ResolveIP(h.option.Server); err == nil {
+		serverAddr = &net.UDPAddr{IP: ip, Port: int(port)}
+	} else {
+		return nil, fmt.Errorf("hysteria2 resolve %s: %w", h.option.Server, err)
+	}
 
 	sni := h.option.SNI
 	if sni == "" {
@@ -158,9 +181,10 @@ func (h *Hysteria2) buildClientConfig() (*hy2client.Config, error) {
 
 	return &hy2client.Config{
 		ConnFactory: &hy2ConnFactory{
-			base:         h.Base,
-			obfs:         h.option.Obfs,
-			obfsPassword: h.option.ObfsPassword,
+			base:            h.Base,
+			transportDialer: td,
+			obfs:            h.option.Obfs,
+			obfsPassword:    h.option.ObfsPassword,
 		},
 		ServerAddr: serverAddr,
 		Auth:       h.option.Password,
@@ -172,6 +196,8 @@ func (h *Hysteria2) buildClientConfig() (*hy2client.Config, error) {
 			MaxConnectionReceiveWindow:     maxConn,
 			MaxIdleTimeout:                 hy2DefaultMaxIdleTimeout,
 			KeepAlivePeriod:                10 * time.Second,
+			DisablePathMTUDiscovery:        td != nil,
+			DisableGSO:                     td != nil,
 		},
 		BandwidthConfig: hy2client.BandwidthConfig{
 			MaxTx: upBPS,
@@ -182,20 +208,72 @@ func (h *Hysteria2) buildClientConfig() (*hy2client.Config, error) {
 
 // DialContext implements C.ProxyAdapter
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (C.Conn, error) {
-	conn, err := h.client.TCP(metadata.RemoteAddress())
-	if err != nil {
-		return nil, err
+	h.mu.Lock()
+	cli := h.client
+	h.mu.Unlock()
+	if cli == nil {
+		return nil, net.ErrClosed
 	}
-	return NewConn(conn, h), nil
+
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan dialResult, 1)
+	go func() {
+		conn, err := cli.TCP(metadata.RemoteAddress())
+		ch <- dialResult{conn: conn, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return NewConn(res.conn, h), nil
+	case <-ctx.Done():
+		go func() {
+			if res := <-ch; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (C.PacketConn, error) {
-	uc, err := h.client.UDP()
-	if err != nil {
-		return nil, err
+	h.mu.Lock()
+	cli := h.client
+	h.mu.Unlock()
+	if cli == nil {
+		return nil, net.ErrClosed
 	}
-	return newPacketConn(&hy2PacketConn{HyUDPConn: uc}, h), nil
+
+	type udpResult struct {
+		uc  hy2client.HyUDPConn
+		err error
+	}
+	ch := make(chan udpResult, 1)
+	go func() {
+		uc, err := cli.UDP()
+		ch <- udpResult{uc: uc, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return newPacketConn(&hy2PacketConn{HyUDPConn: res.uc}, h), nil
+	case <-ctx.Done():
+		go func() {
+			if res := <-ch; res.uc != nil {
+				_ = res.uc.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 // Close implements io.Closer for clean config reload without blocking on in-flight QUIC handshakes.
@@ -218,13 +296,28 @@ func (h *Hysteria2) Close() error {
 }
 
 type hy2ConnFactory struct {
-	base         *Base
-	obfs         string
-	obfsPassword string
+	base            *Base
+	transportDialer TransportDialer
+	obfs            string
+	obfsPassword    string
 }
 
 func (f *hy2ConnFactory) New(addr net.Addr) (net.PacketConn, error) {
-	pc, err := dialer.ListenPacket(context.Background(), "udp", "", f.base.DialOptions()...)
+	var (
+		pc  net.PacketConn
+		err error
+	)
+	if f.transportDialer != nil {
+		dialCtx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+		defer cancel()
+		raddr := ""
+		if addr != nil {
+			raddr = addr.String()
+		}
+		pc, err = f.transportDialer.ListenPacket(dialCtx, "udp", raddr)
+	} else {
+		pc, err = dialer.ListenPacket(context.Background(), "udp", "", f.base.DialOptions()...)
+	}
 	if err != nil {
 		return nil, err
 	}

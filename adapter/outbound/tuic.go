@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Dreamacro/clash/component/dialer"
@@ -19,8 +20,24 @@ import (
 
 type Tuic struct {
 	*Base
-	option *TuicOption
-	client *tuic.Client
+	option          *TuicOption
+	client          *tuic.Client
+	mu              sync.Mutex
+	transportDialer TransportDialer
+}
+
+// SetTransportDialer implements TransportDialerSetter for dialer-proxy chaining.
+func (t *Tuic) SetTransportDialer(d TransportDialer) {
+	t.mu.Lock()
+	t.transportDialer = d
+	t.mu.Unlock()
+}
+
+func (t *Tuic) getTransportDialer() TransportDialer {
+	t.mu.Lock()
+	d := t.transportDialer
+	t.mu.Unlock()
+	return d
 }
 
 type TuicOption struct {
@@ -124,22 +141,37 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		Heartbeat:      heartbeat,
 		TLSConfig:      tlsCfg,
 		DialPacket: func(ctx context.Context) (net.PacketConn, net.Addr, error) {
-			var ip net.IP
+			td := t.getTransportDialer()
+			var targetAddr net.Addr
 			if option.IP != "" {
-				ip = net.ParseIP(option.IP)
+				if ip := net.ParseIP(option.IP); ip != nil {
+					targetAddr = &net.UDPAddr{IP: ip, Port: option.Port}
+				}
 			}
-			if ip == nil {
-				var err error
-				ip, err = resolver.ResolveIP(option.Server)
-				if err != nil {
+			if targetAddr == nil {
+				if ip := net.ParseIP(option.Server); ip != nil {
+					targetAddr = &net.UDPAddr{IP: ip, Port: option.Port}
+				} else if td != nil {
+					targetAddr = &domainUDPAddr{host: option.Server, port: option.Port}
+				} else if ip, err := resolver.ResolveIP(option.Server); err == nil {
+					targetAddr = &net.UDPAddr{IP: ip, Port: option.Port}
+				} else {
 					return nil, nil, err
 				}
 			}
-			pc, err := dialer.ListenPacket(ctx, "udp", "", t.Base.DialOptions()...)
+			var (
+				pc  net.PacketConn
+				err error
+			)
+			if td != nil {
+				pc, err = td.ListenPacket(ctx, "udp", targetAddr.String())
+			} else {
+				pc, err = dialer.ListenPacket(ctx, "udp", "", t.Base.DialOptions()...)
+			}
 			if err != nil {
 				return nil, nil, err
 			}
-			return pc, &net.UDPAddr{IP: ip, Port: option.Port}, nil
+			return pc, targetAddr, nil
 		},
 	})
 

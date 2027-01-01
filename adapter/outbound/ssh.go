@@ -19,12 +19,20 @@ import (
 
 type Ssh struct {
 	*Base
-	option    *SshOption
-	sshConfig *ssh.ClientConfig
+	option          *SshOption
+	sshConfig       *ssh.ClientConfig
+	transportDialer TransportDialer
 
 	mu     sync.Mutex
 	client *ssh.Client
 	closed bool
+}
+
+// SetTransportDialer implements TransportDialerSetter for dialer-proxy chaining.
+func (s *Ssh) SetTransportDialer(d TransportDialer) {
+	s.mu.Lock()
+	s.transportDialer = d
+	s.mu.Unlock()
 }
 
 type SshOption struct {
@@ -133,7 +141,15 @@ func (s *Ssh) getClient(ctx context.Context, opts ...dialer.Option) (*ssh.Client
 		return s.client, nil
 	}
 
-	rawConn, err := dialer.DialContext(ctx, "tcp", s.addr, s.Base.DialOptions(opts...)...)
+	var (
+		rawConn net.Conn
+		err     error
+	)
+	if s.transportDialer != nil {
+		rawConn, err = s.transportDialer.DialContext(ctx, "tcp", s.addr)
+	} else {
+		rawConn, err = dialer.DialContext(ctx, "tcp", s.addr, s.Base.DialOptions(opts...)...)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -20,12 +20,26 @@ import (
 
 type Mieru struct {
 	*Base
-	option *MieruOption
-	cfg    *mieruclient.ClientConfig
+	option          *MieruOption
+	cfg             *mieruclient.ClientConfig
+	tcpDialer       *mieruDialer
+	packetDialer    *mieruPacketDialer
 
 	mu     sync.Mutex
 	client mieruclient.Client
 	closed bool
+}
+
+// SetTransportDialer implements TransportDialerSetter for dialer-proxy chaining.
+func (m *Mieru) SetTransportDialer(d TransportDialer) {
+	m.mu.Lock()
+	if m.tcpDialer != nil {
+		m.tcpDialer.setTransportDialer(d)
+	}
+	if m.packetDialer != nil {
+		m.packetDialer.setTransportDialer(d)
+	}
+	m.mu.Unlock()
 }
 
 type MieruOption struct {
@@ -141,10 +155,12 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 		rmark: option.RoutingMark,
 	}
 
+	tcpDialer := &mieruDialer{base: base}
+	packetDialer := &mieruPacketDialer{base: base}
 	clientCfg := &mieruclient.ClientConfig{
 		Profile:      profile,
-		Dialer:       &mieruDialer{base: base},
-		PacketDialer: &mieruPacketDialer{base: base},
+		Dialer:       tcpDialer,
+		PacketDialer: packetDialer,
 		Resolver:     &mieruResolver{},
 	}
 
@@ -155,10 +171,12 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 	}
 
 	return &Mieru{
-		Base:   base,
-		option: &option,
-		cfg:    clientCfg,
-		client: testCli,
+		Base:         base,
+		option:       &option,
+		cfg:          clientCfg,
+		tcpDialer:    tcpDialer,
+		packetDialer: packetDialer,
+		client:       testCli,
 	}, nil
 }
 
@@ -243,18 +261,46 @@ func (m *Mieru) Close() error {
 }
 
 type mieruDialer struct {
-	base *Base
+	base            *Base
+	mu              sync.RWMutex
+	transportDialer TransportDialer
+}
+
+func (d *mieruDialer) setTransportDialer(td TransportDialer) {
+	d.mu.Lock()
+	d.transportDialer = td
+	d.mu.Unlock()
 }
 
 func (d *mieruDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d.mu.RLock()
+	td := d.transportDialer
+	d.mu.RUnlock()
+	if td != nil {
+		return td.DialContext(ctx, network, address)
+	}
 	return dialer.DialContext(ctx, network, address, d.base.DialOptions()...)
 }
 
 type mieruPacketDialer struct {
-	base *Base
+	base            *Base
+	mu              sync.RWMutex
+	transportDialer TransportDialer
+}
+
+func (d *mieruPacketDialer) setTransportDialer(td TransportDialer) {
+	d.mu.Lock()
+	d.transportDialer = td
+	d.mu.Unlock()
 }
 
 func (d *mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, raddr string) (net.PacketConn, error) {
+	d.mu.RLock()
+	td := d.transportDialer
+	d.mu.RUnlock()
+	if td != nil {
+		return td.ListenPacket(ctx, network, raddr)
+	}
 	return dialer.ListenPacket(ctx, network, laddr, d.base.DialOptions()...)
 }
 

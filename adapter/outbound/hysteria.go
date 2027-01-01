@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"strconv"
+	"sync"
 
 	"github.com/Dreamacro/clash/component/dialer"
 	"github.com/Dreamacro/clash/component/resolver"
@@ -18,9 +19,25 @@ import (
 
 type Hysteria struct {
 	*Base
-	option *HysteriaOption
-	ports  []uint16
-	client *hysteria.Client
+	option          *HysteriaOption
+	ports           []uint16
+	client          *hysteria.Client
+	mu              sync.Mutex
+	transportDialer TransportDialer
+}
+
+// SetTransportDialer implements TransportDialerSetter for dialer-proxy chaining.
+func (h *Hysteria) SetTransportDialer(d TransportDialer) {
+	h.mu.Lock()
+	h.transportDialer = d
+	h.mu.Unlock()
+}
+
+func (h *Hysteria) getTransportDialer() TransportDialer {
+	h.mu.Lock()
+	d := h.transportDialer
+	h.mu.Unlock()
+	return d
 }
 
 type HysteriaOption struct {
@@ -114,22 +131,37 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 		RecvWindow:     option.RecvWindow,
 		TLSConfig:      tlsCfg,
 		DialPacket: func(ctx context.Context) (net.PacketConn, net.Addr, error) {
-			ip, err := resolver.ResolveIP(option.Server)
-			if err != nil {
-				return nil, nil, err
-			}
+			td := h.getTransportDialer()
 			port := h.ports[0]
 			if len(h.ports) > 1 {
 				port = h.ports[rand.IntN(len(h.ports))]
 			}
-			pc, err := dialer.ListenPacket(ctx, "udp", "", h.Base.DialOptions()...)
+			var targetAddr net.Addr
+			if ip := net.ParseIP(option.Server); ip != nil {
+				targetAddr = &net.UDPAddr{IP: ip, Port: int(port)}
+			} else if td != nil {
+				targetAddr = &domainUDPAddr{host: option.Server, port: int(port)}
+			} else if ip, err := resolver.ResolveIP(option.Server); err == nil {
+				targetAddr = &net.UDPAddr{IP: ip, Port: int(port)}
+			} else {
+				return nil, nil, err
+			}
+			var (
+				pc  net.PacketConn
+				err error
+			)
+			if td != nil {
+				pc, err = td.ListenPacket(ctx, "udp", targetAddr.String())
+			} else {
+				pc, err = dialer.ListenPacket(ctx, "udp", "", h.Base.DialOptions()...)
+			}
 			if err != nil {
 				return nil, nil, err
 			}
 			if option.Obfs != "" {
 				pc = hysteria.NewXPlusPacketConn(pc, []byte(option.Obfs))
 			}
-			return pc, &net.UDPAddr{IP: ip, Port: int(port)}, nil
+			return pc, targetAddr, nil
 		},
 	})
 

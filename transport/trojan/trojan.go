@@ -184,13 +184,22 @@ func WritePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
 	return total, nil
 }
 
+type udpDomainAddr string
+
+func (a udpDomainAddr) Network() string { return "udp" }
+func (a udpDomainAddr) String() string  { return string(a) }
+
 func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, int, error) {
 	addr, err := socks5.ReadAddr(r, payload)
 	if err != nil {
 		return nil, 0, 0, errors.New("read addr error")
 	}
-	uAddr := addr.UDPAddr()
-	if uAddr == nil {
+	var rAddr net.Addr
+	if uAddr := addr.UDPAddr(); uAddr != nil {
+		rAddr = uAddr
+	} else if len(addr) > 0 && addr[0] == socks5.AtypDomainName {
+		rAddr = udpDomainAddr(addr.String())
+	} else {
 		return nil, 0, 0, errors.New("parse addr error")
 	}
 
@@ -217,7 +226,7 @@ func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, int, error) {
 		return nil, 0, 0, errors.New("read packet error")
 	}
 
-	return uAddr, length, total - length, nil
+	return rAddr, length, total - length, nil
 }
 
 func New(option *Option) *Trojan {
@@ -232,7 +241,14 @@ type PacketConn struct {
 }
 
 func (pc *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	return WritePacket(pc, socks5.ParseAddr(addr.String()), b)
+	socksAddr := socks5.ParseAddr(addr.String())
+	if socksAddr == nil {
+		return 0, errors.New("trojan: invalid target address")
+	}
+	if _, err := WritePacket(pc, socksAddr, b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 func (pc *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {

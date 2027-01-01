@@ -28,18 +28,25 @@ type StreamPacketAdapter interface {
 // DialerProxyAdapter wraps any ProxyAdapter to dial its upstream server through
 // another proxy or proxy-group named by `dialer-proxy`.
 type DialerProxyAdapter struct {
-	inner           C.ProxyAdapter
-	dialerProxyName string
+	inner              C.ProxyAdapter
+	dialerProxyName    string
+	useTransportDialer bool
 
-	mu     sync.RWMutex
-	lookup func(name string) C.Proxy
+	mu        sync.RWMutex
+	lookup    func(name string) C.Proxy
+	hopChains C.Chain
 }
 
 func NewDialerProxy(inner C.ProxyAdapter, dialerProxyName string) *DialerProxyAdapter {
-	return &DialerProxyAdapter{
+	d := &DialerProxyAdapter{
 		inner:           inner,
 		dialerProxyName: strings.TrimSpace(dialerProxyName),
 	}
+	if setter, ok := inner.(outbound.TransportDialerSetter); ok {
+		d.useTransportDialer = true
+		setter.SetTransportDialer(&dialerProxyTransport{parent: d})
+	}
+	return d
 }
 
 func (d *DialerProxyAdapter) DialerProxyName() string {
@@ -84,7 +91,26 @@ func (d *DialerProxyAdapter) Close() error {
 	return nil
 }
 
-func (d *DialerProxyAdapter) dialHop(ctx context.Context, opts ...dialer.Option) (C.Conn, error) {
+func (d *DialerProxyAdapter) setHopChains(chains C.Chain) {
+	cp := make(C.Chain, len(chains))
+	copy(cp, chains)
+	d.mu.Lock()
+	d.hopChains = cp
+	d.mu.Unlock()
+}
+
+func (d *DialerProxyAdapter) getHopChains() C.Chain {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.hopChains) > 0 {
+		cp := make(C.Chain, len(d.hopChains))
+		copy(cp, d.hopChains)
+		return cp
+	}
+	return C.Chain{d.dialerProxyName}
+}
+
+func (d *DialerProxyAdapter) dialHopAddress(ctx context.Context, rawAddr string, opts ...dialer.Option) (C.Conn, error) {
 	depth, _ := ctx.Value(dialerProxyDepthKey{}).(int)
 	if depth >= maxDialerProxyDepth {
 		return nil, fmt.Errorf("dialer-proxy loop or max depth (%d) exceeded at %q -> %q", maxDialerProxyDepth, d.Name(), d.dialerProxyName)
@@ -95,19 +121,79 @@ func (d *DialerProxyAdapter) dialHop(ctx context.Context, opts ...dialer.Option)
 		return nil, err
 	}
 
-	hopMeta, err := addrToHopMetadata(d.inner.Addr())
+	hopMeta, err := addrToHopMetadata(rawAddr, C.TCP)
 	if err != nil {
-		return nil, fmt.Errorf("dialer-proxy invalid target %q: %w", d.inner.Addr(), err)
+		return nil, fmt.Errorf("dialer-proxy invalid target %q: %w", rawAddr, err)
 	}
 
 	hopCtx := context.WithValue(ctx, dialerProxyDepthKey{}, depth+1)
-	return dialerProxy.DialContext(hopCtx, hopMeta, opts...)
+	conn, err := dialerProxy.DialContext(hopCtx, hopMeta, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("dialer-proxy %s -> %s: %w", d.dialerProxyName, rawAddr, err)
+	}
+	d.setHopChains(conn.Chains())
+	return conn, nil
+}
+
+func (d *DialerProxyAdapter) listenHopPacket(ctx context.Context, rawAddr string) (net.PacketConn, error) {
+	depth, _ := ctx.Value(dialerProxyDepthKey{}).(int)
+	if depth >= maxDialerProxyDepth {
+		return nil, fmt.Errorf("dialer-proxy loop or max depth (%d) exceeded at %q -> %q", maxDialerProxyDepth, d.Name(), d.dialerProxyName)
+	}
+
+	dialerProxy, err := d.resolveDialerProxy()
+	if err != nil {
+		return nil, err
+	}
+	if !dialerProxy.SupportUDP() {
+		return nil, fmt.Errorf("dialer-proxy %q does not support UDP (required by %s)", d.dialerProxyName, d.Name())
+	}
+
+	target := rawAddr
+	if target == "" {
+		target = d.inner.Addr()
+	}
+	hopMeta, err := addrToHopMetadata(target, C.UDP)
+	if err != nil {
+		return nil, fmt.Errorf("dialer-proxy invalid UDP target %q: %w", target, err)
+	}
+
+	hopCtx := context.WithValue(ctx, dialerProxyDepthKey{}, depth+1)
+	pc, err := dialerProxy.ListenPacketContext(hopCtx, hopMeta)
+	if err != nil {
+		return nil, fmt.Errorf("dialer-proxy %s (udp) -> %s: %w", d.dialerProxyName, target, err)
+	}
+	d.setHopChains(pc.Chains())
+	return &dialerPacketConn{
+		PacketConn:        pc,
+		overrideForDomain: hopMeta.DstIP == nil && hopMeta.Host != "",
+	}, nil
 }
 
 func (d *DialerProxyAdapter) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (C.Conn, error) {
-	hopConn, err := d.dialHop(ctx, opts...)
+	if d.useTransportDialer {
+		depth, _ := ctx.Value(dialerProxyDepthKey{}).(int)
+		if depth >= maxDialerProxyDepth {
+			return nil, fmt.Errorf("dialer-proxy loop or max depth (%d) exceeded at %q -> %q", maxDialerProxyDepth, d.Name(), d.dialerProxyName)
+		}
+		if _, err := d.resolveDialerProxy(); err != nil {
+			return nil, err
+		}
+		hopCtx := context.WithValue(ctx, dialerProxyDepthKey{}, depth+1)
+		c, err := d.inner.DialContext(hopCtx, metadata, opts...)
+		if err != nil {
+			return nil, err
+		}
+		hopChains := d.getHopChains()
+		chain := make(C.Chain, 0, len(c.Chains())+len(hopChains))
+		chain = append(chain, c.Chains()...)
+		chain = append(chain, hopChains...)
+		return &chainedConn{Conn: c, chain: chain}, nil
+	}
+
+	hopConn, err := d.dialHopAddress(ctx, d.inner.Addr(), opts...)
 	if err != nil {
-		return nil, fmt.Errorf("dialer-proxy %s -> %s: %w", d.dialerProxyName, d.inner.Addr(), err)
+		return nil, err
 	}
 
 	streamConn, err := d.inner.StreamConn(hopConn, metadata)
@@ -123,14 +209,34 @@ func (d *DialerProxyAdapter) DialContext(ctx context.Context, metadata *C.Metada
 }
 
 func (d *DialerProxyAdapter) ListenPacketContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (C.PacketConn, error) {
+	if d.useTransportDialer {
+		depth, _ := ctx.Value(dialerProxyDepthKey{}).(int)
+		if depth >= maxDialerProxyDepth {
+			return nil, fmt.Errorf("dialer-proxy loop or max depth (%d) exceeded at %q -> %q", maxDialerProxyDepth, d.Name(), d.dialerProxyName)
+		}
+		if _, err := d.resolveDialerProxy(); err != nil {
+			return nil, err
+		}
+		hopCtx := context.WithValue(ctx, dialerProxyDepthKey{}, depth+1)
+		pc, err := d.inner.ListenPacketContext(hopCtx, metadata, opts...)
+		if err != nil {
+			return nil, err
+		}
+		hopChains := d.getHopChains()
+		chain := make(C.Chain, 0, len(pc.Chains())+len(hopChains))
+		chain = append(chain, pc.Chains()...)
+		chain = append(chain, hopChains...)
+		return &chainedPacketConn{PacketConn: pc, chain: chain}, nil
+	}
+
 	spa, ok := d.inner.(StreamPacketAdapter)
 	if !ok {
 		return nil, fmt.Errorf("proxy %s does not support UDP over dialer-proxy %s", d.inner.Name(), d.dialerProxyName)
 	}
 
-	hopConn, err := d.dialHop(ctx, opts...)
+	hopConn, err := d.dialHopAddress(ctx, d.inner.Addr(), opts...)
 	if err != nil {
-		return nil, fmt.Errorf("dialer-proxy %s -> %s: %w", d.dialerProxyName, d.inner.Addr(), err)
+		return nil, err
 	}
 
 	pc, err := spa.StreamPacketConn(hopConn, metadata)
@@ -145,7 +251,66 @@ func (d *DialerProxyAdapter) ListenPacketContext(ctx context.Context, metadata *
 	return &chainedPacketConn{PacketConn: pc, chain: chain}, nil
 }
 
-func addrToHopMetadata(rawAddr string) (*C.Metadata, error) {
+type dialerProxyTransport struct {
+	parent *DialerProxyAdapter
+}
+
+func (t *dialerProxyTransport) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return t.parent.dialHopAddress(ctx, address)
+}
+
+func (t *dialerProxyTransport) ListenPacket(ctx context.Context, network, raddr string) (net.PacketConn, error) {
+	return t.parent.listenHopPacket(ctx, raddr)
+}
+
+// dialerPacketConn normalizes a proxied C.PacketConn for QUIC/UDP transports:
+// LocalAddr is always a *net.UDPAddr, WriteTo returns len(p) on success, and
+// domain-targeted dials preserve the peer addr expected by quic-go.
+type dialerPacketConn struct {
+	net.PacketConn
+	overrideForDomain bool
+
+	mu            sync.RWMutex
+	lastWriteAddr net.Addr
+}
+
+func (c *dialerPacketConn) LocalAddr() net.Addr {
+	if addr, ok := c.PacketConn.LocalAddr().(*net.UDPAddr); ok && addr != nil {
+		return addr
+	}
+	return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+}
+
+func (c *dialerPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.overrideForDomain && addr != nil {
+		c.mu.Lock()
+		c.lastWriteAddr = addr
+		c.mu.Unlock()
+	}
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if err != nil {
+		return n, err
+	}
+	return len(p), nil
+}
+
+func (c *dialerPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err != nil {
+		return n, addr, err
+	}
+	if c.overrideForDomain {
+		c.mu.RLock()
+		override := c.lastWriteAddr
+		c.mu.RUnlock()
+		if override != nil {
+			return n, override, nil
+		}
+	}
+	return n, addr, nil
+}
+
+func addrToHopMetadata(rawAddr string, network C.NetWork) (*C.Metadata, error) {
 	host, portStr, err := net.SplitHostPort(rawAddr)
 	if err != nil {
 		return nil, err
@@ -155,7 +320,7 @@ func addrToHopMetadata(rawAddr string) (*C.Metadata, error) {
 		return nil, err
 	}
 	meta := &C.Metadata{
-		NetWork: C.TCP,
+		NetWork: network,
 		DstPort: C.Port(port),
 	}
 	if ip := net.ParseIP(host); ip != nil {

@@ -5,10 +5,35 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strconv"
 
 	"github.com/Dreamacro/clash/component/dialer"
 	C "github.com/Dreamacro/clash/constant"
 )
+
+// TransportDialer supplies underlying TCP/UDP connections for session-oriented
+// or UDP-based outbounds (Hysteria2, Hysteria, TUIC, AnyTLS, SSH, Mieru)
+// when chained behind a dialer-proxy.
+type TransportDialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+	ListenPacket(ctx context.Context, network, raddr string) (net.PacketConn, error)
+}
+
+// TransportDialerSetter is implemented by outbounds that dial their upstream
+// via an injectable TransportDialer rather than StreamConn.
+type TransportDialerSetter interface {
+	SetTransportDialer(d TransportDialer)
+}
+
+// domainUDPAddr carries an unresolved host:port as a net.Addr so a remote
+// dialer-proxy can resolve the UDP endpoint when local DNS is unavailable.
+type domainUDPAddr struct {
+	host string
+	port int
+}
+
+func (a *domainUDPAddr) Network() string { return "udp" }
+func (a *domainUDPAddr) String() string  { return net.JoinHostPort(a.host, strconv.Itoa(a.port)) }
 
 type Base struct {
 	name  string

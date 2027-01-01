@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/Dreamacro/clash/adapter"
 	C "github.com/Dreamacro/clash/constant"
+	"github.com/Dreamacro/clash/transport/socks5"
+	"github.com/Dreamacro/clash/transport/trojan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,4 +132,61 @@ func serveMinimalHTTPConnect(ln net.Listener, hits *int) {
 			_, _ = io.Copy(client, upstream)
 		}(c)
 	}
+}
+
+func TestDialerProxyHysteria2RequiresUDPOnHop1(t *testing.T) {
+	yml := `
+mixed-port: 7890
+mode: rule
+proxies:
+  - name: tcp-only-hop1
+    type: http
+    server: 127.0.0.1
+    port: 1
+  - name: hy2-chained
+    type: hysteria2
+    server: example.com
+    port: 443
+    password: secret
+    skip-cert-verify: true
+    dialer-proxy: tcp-only-hop1
+proxy-groups:
+  - name: G
+    type: select
+    proxies:
+      - hy2-chained
+rules:
+  - MATCH,G
+`
+	require.NoError(t, Validate([]byte(yml)))
+
+	cfg, err := Parse([]byte(yml))
+	require.NoError(t, err)
+	defer cfg.Close()
+
+	p := cfg.Proxies["hy2-chained"]
+	require.NotNil(t, p)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err = p.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Host: "www.gstatic.com", DstPort: 443})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "does not support UDP")
+}
+
+func TestTrojanReadPacketDomainAddr(t *testing.T) {
+	var wire bytes.Buffer
+	addr := socks5.ParseAddr("pq.us1.globals-download.com:35000")
+	require.NotNil(t, addr)
+	payload := []byte("quic-reply-bytes")
+	_, err := trojan.WritePacket(&wire, addr, payload)
+	require.NoError(t, err)
+
+	buf := make([]byte, 512)
+	gotAddr, n, remain, err := trojan.ReadPacket(&wire, buf)
+	require.NoError(t, err)
+	require.Equal(t, 0, remain)
+	require.Equal(t, payload, buf[:n])
+	require.Equal(t, "udp", gotAddr.Network())
+	require.Equal(t, "pq.us1.globals-download.com:35000", gotAddr.String())
 }
