@@ -10,6 +10,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/Dreamacro/clash/common/pool"
@@ -47,7 +48,7 @@ type visionConn struct {
 	writeDirect       bool
 	writeFilterCount  int
 	innerTLS          bool
-	innerTLS13        bool
+	innerTLS13        atomic.Bool
 	writeHandshakeRem int
 
 	rMux             sync.Mutex
@@ -55,6 +56,8 @@ type visionConn struct {
 	readPadding      bool
 	readDirect       bool
 	readDirectReader io.Reader
+	readInBlock      bool
+	readFilterCount  int
 	readCmd          byte
 	readContentRem   int
 	readPaddingRem   int
@@ -72,6 +75,7 @@ func newVisionConn(vlessConn *Conn, tlsConn, rawConn net.Conn, id uuid.UUID) *vi
 		writeFilterCount: 8,
 		readFilterUUID:   true,
 		readPadding:      true,
+		readFilterCount:  8,
 		readCmd:          visionPaddingContinue,
 	}
 }
@@ -87,11 +91,18 @@ func (v *visionConn) inspectInnerTLS(p []byte) {
 	if len(p) >= 6 && bytes.HasPrefix(p, tlsServerHandshakeStart) && p[5] == 0x02 {
 		v.innerTLS = true
 		if bytes.Contains(p, tls13SupportedVersions) {
-			v.innerTLS13 = true
+			v.innerTLS13.Store(true)
 		}
 	}
-	if v.innerTLS && bytes.HasPrefix(p, tlsApplicationDataStart) {
-		v.innerTLS13 = true
+}
+
+func (v *visionConn) inspectServerTLS(p []byte) {
+	if v.readFilterCount <= 0 || v.innerTLS13.Load() {
+		return
+	}
+	v.readFilterCount--
+	if bytes.Contains(p, tls13SupportedVersions) {
+		v.innerTLS13.Store(true)
 	}
 }
 
@@ -128,7 +139,7 @@ func (v *visionConn) Write(p []byte) (int, error) {
 		switchDirect := false
 
 		if v.innerTLS && bytes.HasPrefix(chunk, tlsApplicationDataStart) {
-			if v.canDirectCopy() {
+			if v.innerTLS13.Load() && v.canDirectCopy() {
 				cmd = visionPaddingDirect
 				switchDirect = true
 			} else {
@@ -191,7 +202,21 @@ func (v *visionConn) Read(p []byte) (int, error) {
 	}
 
 	for {
-		// Drain remaining padding bytes from previous block.
+		// 1. Read content bytes of the current block FIRST (wire order: header -> content -> padding).
+		if v.readContentRem > 0 {
+			toRead := v.readContentRem
+			if toRead > len(p) {
+				toRead = len(p)
+			}
+			n, err := v.Conn.Read(p[:toRead])
+			v.readContentRem -= n
+			if n > 0 {
+				v.inspectServerTLS(p[:n])
+			}
+			return n, err
+		}
+
+		// 2. Drain trailing padding bytes after all content of the current block has been read.
 		if v.readPaddingRem > 0 {
 			discard := pool.Get(v.readPaddingRem)
 			n, err := io.ReadFull(v.Conn, discard[:v.readPaddingRem])
@@ -200,6 +225,11 @@ func (v *visionConn) Read(p []byte) (int, error) {
 			if err != nil {
 				return 0, err
 			}
+		}
+
+		// 3. Finalize block command (handles both padLen > 0 and padLen == 0).
+		if v.readInBlock {
+			v.readInBlock = false
 			if v.readCmd == visionPaddingEnd {
 				v.readPadding = false
 				return v.Conn.Read(p)
@@ -210,18 +240,7 @@ func (v *visionConn) Read(p []byte) (int, error) {
 			}
 		}
 
-		// Read remaining content bytes from current block.
-		if v.readContentRem > 0 {
-			toRead := v.readContentRem
-			if toRead > len(p) {
-				toRead = len(p)
-			}
-			n, err := v.Conn.Read(p[:toRead])
-			v.readContentRem -= n
-			return n, err
-		}
-
-		// Start of a new Vision padded block: optional 16-byte UUID on first block.
+		// 4. Start of a new Vision padded block: optional 16-byte UUID on first block.
 		if v.readFilterUUID {
 			var idBuf [16]byte
 			if _, err := io.ReadFull(v.Conn, idBuf[:]); err != nil {
@@ -244,17 +263,7 @@ func (v *visionConn) Read(p []byte) (int, error) {
 		v.readCmd = hdr[0]
 		v.readContentRem = int(binary.BigEndian.Uint16(hdr[1:3]))
 		v.readPaddingRem = int(binary.BigEndian.Uint16(hdr[3:5]))
-
-		if v.readContentRem == 0 && v.readPaddingRem == 0 {
-			if v.readCmd == visionPaddingEnd {
-				v.readPadding = false
-				return v.Conn.Read(p)
-			}
-			if v.readCmd == visionPaddingDirect {
-				v.switchReadDirect()
-				return v.readDirectReader.Read(p)
-			}
-		}
+		v.readInBlock = true
 	}
 }
 

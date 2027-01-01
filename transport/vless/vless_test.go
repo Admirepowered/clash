@@ -154,3 +154,56 @@ func TestVisionExtractTLSBuffersOnGo126(t *testing.T) {
 	require.NotNil(t, in)
 	require.NotNil(t, rawIn)
 }
+
+func TestVisionPaddingReadOrderAndZeroPadTransition(t *testing.T) {
+	cli, err := NewClient(Config{UUID: "b831381d-6324-4d53-ad4f-8cda48b30811", Flow: XRV})
+	require.NoError(t, err)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	vc, err := cli.StreamConn(c1, nil, &DstAddr{
+		AddrType: AtypIPv4,
+		Addr:     []byte{1, 1, 1, 1},
+		Port:     443,
+	})
+	require.NoError(t, err)
+
+	uid := cli.UUID()
+	errCh := make(chan error, 1)
+	go func() {
+		// Drain client request so Write doesn't block
+		tmp := make([]byte, 2048)
+		_, _ = c2.Read(tmp)
+
+		// Write VLESS response header (ver=0, addonsLen=0)
+		// + Block 1: UUID(16) + cmd=Continue(0x00) + contentLen=5 + padLen=12 + "HELLO" + 12 random padding bytes
+		// + Block 2: cmd=End(0x01) + contentLen=6 + padLen=0 + "-WORLD" (zero padding!)
+		// + Unpadded trailing raw bytes: "!"
+		var wire bytes.Buffer
+		wire.Write([]byte{0x00, 0x00})
+		wire.Write(uid[:])
+		wire.WriteByte(visionPaddingContinue)
+		_ = binary.Write(&wire, binary.BigEndian, uint16(5))
+		_ = binary.Write(&wire, binary.BigEndian, uint16(12))
+		wire.WriteString("HELLO")
+		wire.Write(bytes.Repeat([]byte{0xAA}, 12))
+		wire.WriteByte(visionPaddingEnd)
+		_ = binary.Write(&wire, binary.BigEndian, uint16(6))
+		_ = binary.Write(&wire, binary.BigEndian, uint16(0))
+		wire.WriteString("-WORLD")
+		wire.WriteString("!")
+		_, err := c2.Write(wire.Bytes())
+		errCh <- err
+	}()
+
+	_, err = vc.Write([]byte("ping"))
+	require.NoError(t, err)
+
+	got := make([]byte, 12)
+	_, err = io.ReadFull(vc, got)
+	require.NoError(t, err)
+	require.Equal(t, "HELLO-WORLD!", string(got))
+	require.NoError(t, <-errCh)
+}

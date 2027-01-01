@@ -12,6 +12,7 @@ import (
 
 	"github.com/Dreamacro/clash/adapter/outbound"
 	"github.com/Dreamacro/clash/component/dialer"
+	"github.com/Dreamacro/clash/component/resolver"
 	C "github.com/Dreamacro/clash/constant"
 )
 
@@ -326,6 +327,20 @@ func addrToHopMetadata(rawAddr string, network C.NetWork) (*C.Metadata, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		meta.DstIP = ip
 	} else if host != "" {
+		if ips, alias, matched := resolver.ResolveHosts(resolver.DefaultHosts, host); matched {
+			if len(ips) > 0 {
+				if resolver.DisableIPv6 {
+					if v4 := resolver.FilterIPv4(ips); len(v4) > 0 {
+						ips = v4
+					}
+				}
+				meta.DstIP = ips[0]
+				return meta, nil
+			}
+			if alias != "" {
+				host = alias
+			}
+		}
 		meta.Host = host
 	} else {
 		return nil, errors.New("empty host")
